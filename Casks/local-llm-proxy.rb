@@ -1,6 +1,6 @@
 cask "local-llm-proxy" do
-  version "0.1.0"
-  sha256 "0f09f923147bfd5d16051ca540af10638d4e84d906a8e7797891f3031baa8247"
+  version "0.2.0"
+  sha256 "2842dee4eab01771635de3a9bab2fdc5fbe4df4a30ba42cd325d97455ed798df"
 
   url "https://github.com/markushaug/local-llm-proxy/releases/download/v#{version}/LocalLLMProxy-v#{version}-macos-arm64.zip"
   name "Local LLM Proxy"
