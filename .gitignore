@@ -1,0 +1,8 @@
+node_modules/
+dist/
+macos/LocalLLMProxy.app/
+macos/.build/
+*.tgz
+*.zip
+*.log
+.DS_Store

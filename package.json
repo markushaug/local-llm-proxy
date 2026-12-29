@@ -1,0 +1,58 @@
+{
+  "name": "local-llm-proxy",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Minimal local LLM proxy for macOS — Keychain secrets, virtual API tokens, per-key quotas, cost tracking, outbound IP proxy, and native menu bar companion.",
+  "author": {
+    "name": "Markus Haug",
+    "email": "mh@haugmarkus.com",
+    "url": "https://haugmarkus.com"
+  },
+  "homepage": "https://github.com/markushaug/local-llm-proxy#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/markushaug/local-llm-proxy.git"
+  },
+  "bugs": {
+    "url": "https://github.com/markushaug/local-llm-proxy/issues"
+  },
+  "keywords": [
+    "llm",
+    "proxy",
+    "macos",
+    "keychain",
+    "openai",
+    "anthropic",
+    "claude",
+    "gemini",
+    "quota",
+    "menubar"
+  ],
+  "files": [
+    "bin/",
+    "src/",
+    "macos/CompanionApp.swift",
+    "macos/GenerateIcon.swift",
+    "macos/build.sh",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "SECURITY.md"
+  ],
+  "bin": {
+    "llmp": "./bin/llmp.mjs"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "cli": "node bin/llmp.mjs",
+    "monitor": "node bin/llmp.mjs monitor",
+    "build:macos": "bash macos/build.sh",
+    "release:package": "bash macos/package-release.sh",
+    "app": "node bin/llmp.mjs app",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

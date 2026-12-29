@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  macos:
+    name: macOS Test & Build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Prepare ephemeral CI keychain
+        run: |
+          security create-keychain -p ci-pass llmp-ci.keychain
+          security set-keychain-settings -lut 21600 llmp-ci.keychain
+          security unlock-keychain -p ci-pass llmp-ci.keychain
+          security list-keychains -d user -s llmp-ci.keychain login.keychain-db
+          security default-keychain -s llmp-ci.keychain
+
+      - name: Run offline test suite
+        run: npm test
+
+      - name: Build native macOS companion app
+        env:
+          RELEASE_BUILD: "1"
+        run: npm run build:macos
+
+      - name: Validate Homebrew Cask syntax
+        run: ruby -c Casks/local-llm-proxy.rb

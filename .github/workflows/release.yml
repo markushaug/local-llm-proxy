@@ -1,0 +1,150 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Publish Release & Update Homebrew Cask
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve version & tag
+        id: meta
+        run: |
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG_NAME="${{ inputs.tag }}"
+          else
+            TAG_NAME="v${PKG_VERSION}"
+          fi
+          VERSION="${TAG_NAME#v}"
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare ephemeral CI keychain (& optional Developer ID cert)
+        id: cert
+        env:
+          CERT_BASE64: ${{ secrets.DEVELOPER_ID_CERTIFICATE_BASE64 || secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.DEVELOPER_ID_CERTIFICATE_PASSWORD || secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/llmp-release.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -s "$KEYCHAIN_PATH"
+          echo "keychain=${KEYCHAIN_PATH}" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$CERT_BASE64" ] && [ -n "$CERT_PASS" ]; then
+            CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+            echo "$CERT_BASE64" | base64 --decode > "$CERT_PATH"
+            security import "$CERT_PATH" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            rm -f "$CERT_PATH"
+            SIGN_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
+              | grep -m1 'Developer ID Application:' \
+              | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+            echo "identity=${SIGN_IDENTITY:--}" >> "$GITHUB_OUTPUT"
+          else
+            echo "identity=-" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run tests
+        run: npm test
+
+      - name: Package release artifacts
+        id: pkg
+        env:
+          CODESIGN_IDENTITY: ${{ steps.cert.outputs.identity }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 || secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID || secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID || secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          npm run release:package
+          ZIP_FILE="$(ls -1 dist/LocalLLMProxy-v*-macos-*.zip | head -n1)"
+
+          if [ "${CODESIGN_IDENTITY}" != "-" ] && [ -n "$APPLE_API_KEY_BASE64" ] && [ -n "$APPLE_API_KEY_ID" ] && [ -n "$APPLE_API_ISSUER_ID" ]; then
+            KEY_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+            echo "$APPLE_API_KEY_BASE64" | base64 --decode > "$KEY_PATH"
+            chmod 600 "$KEY_PATH"
+            xcrun notarytool submit "$ZIP_FILE" \
+              --key "$KEY_PATH" \
+              --key-id "$APPLE_API_KEY_ID" \
+              --issuer "$APPLE_API_ISSUER_ID" \
+              --wait
+            rm -f "$KEY_PATH"
+            xcrun stapler staple macos/LocalLLMProxy.app
+            /usr/bin/ditto -c -k --sequesterRsrc --keepParent macos/LocalLLMProxy.app "$ZIP_FILE"
+            (cd dist && /usr/bin/shasum -a 256 ./*.zip ./*.tgz > SHA256SUMS.txt)
+          fi
+
+          ZIP_SHA="$(shasum -a 256 "$ZIP_FILE" | awk '{print $1}')"
+          echo "zip_sha=${ZIP_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/*.zip dist/*.tgz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG_NAME" \
+              dist/*.zip \
+              dist/*.tgz \
+              dist/SHA256SUMS.txt \
+              --title "Local LLM Proxy ${TAG_NAME}" \
+              --generate-notes
+          fi
+
+      - name: Update Homebrew Cask on main
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          ZIP_SHA: ${{ steps.pkg.outputs.zip_sha }}
+        run: |
+          git fetch origin main
+          git checkout main
+          node -e '
+            const fs = require("fs");
+            const path = "Casks/local-llm-proxy.rb";
+            let text = fs.readFileSync(path, "utf8");
+            text = text.replace(/version\s+"[^"]+"/, `version "${process.env.VERSION}"`);
+            text = text.replace(/sha256\s+(?::no_check|"[^"]+")/, `sha256 "${process.env.ZIP_SHA}"`);
+            fs.writeFileSync(path, text);
+          '
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/local-llm-proxy.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(cask): update Homebrew Cask for v${VERSION} [skip ci]"
+            git push origin main
+          fi
+
+      - name: Clean up temporary keychain
+        if: always()
+        run: |
+          if [ -n "${{ steps.cert.outputs.keychain }}" ] && [ -f "${{ steps.cert.outputs.keychain }}" ]; then
+            security delete-keychain "${{ steps.cert.outputs.keychain }}" || true
+          fi
