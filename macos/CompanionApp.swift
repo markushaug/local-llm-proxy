@@ -1322,6 +1322,7 @@ struct EndpointCopyPill: View {
 
 struct MenuBarDropdownView: View {
     @ObservedObject var vm: CompanionViewModel
+    @ObservedObject private var updater = UpdateChecker.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1422,6 +1423,11 @@ struct MenuBarDropdownView: View {
             HStack(spacing: 4) {
                 MenuFooterButton(title: "Settings…", shortcut: "⌘,") {
                     vm.openPanel(.keys)
+                }
+                if let update = updater.availableUpdate {
+                    MenuFooterButton(title: "Update v\(update.version)") {
+                        vm.openPanel(.about)
+                    }
                 }
                 Spacer()
                 MenuFooterButton(title: "Quit", shortcut: "⌘Q") {
@@ -2677,19 +2683,23 @@ struct LogPaneView: View {
 // MARK: - Pane 4: About
 
 struct AboutPaneView: View {
+    @ObservedObject private var updater = UpdateChecker.shared
+
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             Spacer()
 
-            BrandEmblemView(size: 68)
+            BrandEmblemView(size: 64)
 
             VStack(spacing: 4) {
                 Text(AppMeta.name)
                     .font(.system(size: 19, weight: .semibold))
-                Text("Version \(AppMeta.version)")
+                Text("Version \(updater.currentVersion)")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
+
+            updateSection
 
             VStack(spacing: 10) {
                 Text(AppMeta.author)
@@ -2711,16 +2721,116 @@ struct AboutPaneView: View {
                     .controlSize(.regular)
                 }
             }
-            .padding(.top, 4)
+            .padding(.top, 2)
 
             Text(AppMeta.copyright)
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
-                .padding(.top, 8)
+                .padding(.top, 4)
 
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var updateSection: some View {
+        VStack(spacing: 6) {
+            switch updater.state {
+            case .idle:
+                Button("Check for Updates") {
+                    updater.checkForUpdates(userInitiated: true)
+                }
+                .controlSize(.small)
+
+            case .checking:
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Checking GitHub Releases…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+
+            case .upToDate:
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.system(size: 12))
+                    Text("Up to date")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Button("Check Again") {
+                        updater.checkForUpdates(userInitiated: true)
+                    }
+                    .controlSize(.mini)
+                }
+
+            case .available(let info):
+                HStack(spacing: 8) {
+                    Button("Update to v\(info.version) & Relaunch") {
+                        updater.downloadAndInstall(info)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+
+                    Button("Release Notes") {
+                        NSWorkspace.shared.open(info.releaseURL)
+                    }
+                    .controlSize(.small)
+                }
+
+            case .downloading(let progress):
+                VStack(spacing: 4) {
+                    ProgressView(value: progress)
+                        .controlSize(.small)
+                        .frame(width: 200)
+                    Text("Downloading update… \(Int(progress * 100))%")
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+            case .verifying:
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Verifying checksum & signature…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+
+            case .installing:
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Installing & relaunching…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+
+            case .error(let msg):
+                VStack(spacing: 4) {
+                    Text(msg)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 340)
+                    Button("Retry") {
+                        updater.checkForUpdates(userInitiated: true)
+                    }
+                    .controlSize(.mini)
+                }
+            }
+
+            Toggle("Check for updates automatically", isOn: $updater.autoCheckEnabled)
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
     }
 }
 
@@ -2759,6 +2869,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
         Task {
             await vm.refresh()
+            UpdateChecker.shared.scheduleAutomaticCheckIfNeeded()
             if CommandLine.arguments.contains("--login") && !vm.proxyRunning {
                 await vm.toggleProxy()
             }
@@ -2799,6 +2910,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     @objc func showAboutAction(_ sender: AnyObject?) {
         showConfigWindow(pane: .about)
+    }
+
+    @objc func checkForUpdatesAction(_ sender: AnyObject?) {
+        showConfigWindow(pane: .about)
+        UpdateChecker.shared.checkForUpdates(userInitiated: true)
     }
 
     @objc func switchPaneKeys(_ sender: AnyObject?) { showConfigWindow(pane: .keys) }
@@ -2902,6 +3018,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: AppMeta.name)
         appMenu.addItem(withTitle: "About \(AppMeta.name)", action: #selector(showAboutAction(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdatesAction(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Settings…", action: #selector(showConfigWindowAction(_:)), keyEquivalent: ",")
         appMenu.addItem(withTitle: "Start / Stop Proxy", action: #selector(toggleProxyAction(_:)), keyEquivalent: "")

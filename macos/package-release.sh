@@ -21,7 +21,7 @@ ZIP_NAME="LocalLLMProxy-v${VERSION}-macos-${ARCH}.zip"
 (cd "$PROJECT_DIR" && npm pack --pack-destination "$DIST_DIR" >/dev/null)
 
 # 4. Generate SHA-256 checksums
-(cd "$DIST_DIR" && /usr/bin/shasum -a 256 ./*.zip ./*.tgz > SHA256SUMS.txt)
+(cd "$DIST_DIR" && /usr/bin/shasum -a 256 *.zip *.tgz > SHA256SUMS.txt)
 
 echo "Release artifacts ready in $DIST_DIR:"
 ls -lh "$DIST_DIR"

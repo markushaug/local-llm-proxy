@@ -33,6 +33,7 @@
     "bin/",
     "src/",
     "macos/CompanionApp.swift",
+    "macos/UpdateChecker.swift",
     "macos/GenerateIcon.swift",
     "macos/build.sh",
     "README.md",

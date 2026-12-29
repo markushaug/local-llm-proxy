@@ -96,8 +96,9 @@ jobs:
               --wait
             rm -f "$KEY_PATH"
             xcrun stapler staple macos/LocalLLMProxy.app
+            xcrun stapler validate macos/LocalLLMProxy.app
             /usr/bin/ditto -c -k --sequesterRsrc --keepParent macos/LocalLLMProxy.app "$ZIP_FILE"
-            (cd dist && /usr/bin/shasum -a 256 ./*.zip ./*.tgz > SHA256SUMS.txt)
+            (cd dist && /usr/bin/shasum -a 256 *.zip *.tgz > SHA256SUMS.txt)
           fi
 
           ZIP_SHA="$(shasum -a 256 "$ZIP_FILE" | awk '{print $1}')"

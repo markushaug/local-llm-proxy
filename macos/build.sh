@@ -87,9 +87,15 @@ fi
   -framework AppKit \
   -framework SwiftUI \
   -framework Security \
+  "$SCRIPT_DIR/UpdateChecker.swift" \
   "$SCRIPT_DIR/CompanionApp.swift" \
   -o "$MACOS_DIR/LocalLLMProxy"
 
-/usr/bin/codesign "${CODESIGN_FLAGS[@]}" "$APP_DIR" >/dev/null 2>&1 || true
+if [[ "$CODESIGN_ID" != "-" ]]; then
+  /usr/bin/codesign "${CODESIGN_FLAGS[@]}" "$APP_DIR"
+  /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+else
+  /usr/bin/codesign "${CODESIGN_FLAGS[@]}" "$APP_DIR" >/dev/null 2>&1 || true
+fi
 
 echo "Built $APP_DIR ($TARGET)"
