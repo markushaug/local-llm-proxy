@@ -93,7 +93,7 @@ version: 1
 privacy:
   mode: standard              # off | standard | strict
   rehydrate: true             # restore masked PII & aliases in streaming responses
-  maskLocalPaths: true        # /Users/<you>/... -> /Users/markus/... (prompts + tool schemas)
+  maskLocalPaths: true        # /Users/<you>/... -> /Users/anon/... (prompts + tool schemas)
   stripClientHeaders: true    # strict header allowlist + body tracking & image EXIF scrub
   forceZeroRetention: true    # inject store: false / data_collection: "deny"
   ner: false                  # on-device Apple NaturalLanguage name/address NER
