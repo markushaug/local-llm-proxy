@@ -1,3 +1,5 @@
+import { callChatGptCodex, fetchChatGptModels } from "./auth-chatgpt.mjs";
+import { callSapAiCore, fetchSapAiCoreModels } from "./auth-sap-aicore.mjs";
 import { normalizeProviderId } from "./keychain.mjs";
 import {
   joinUpstreamUrl,
@@ -5,7 +7,31 @@ import {
   registerDiscoveredModels,
 } from "./models.mjs";
 import { estimateCostUsd } from "./pricing.mjs";
+import {
+  createPrivacyVault,
+  createSseRehydrator,
+  rehydrateJsonResponseText,
+  resolveEffectivePrivacy,
+  sanitizeRequestPayload,
+  scrubOutboundHeaders,
+} from "./privacy.mjs";
+import { isLocalhostUrl } from "./store.mjs";
 import { createSseUsageTracker, extractUsageFromJson } from "./usage.mjs";
+
+const sessionVaults = new Map();
+
+function getVaultForKey(keyId) {
+  let v = sessionVaults.get(keyId);
+  if (!v) {
+    if (sessionVaults.size > 64) {
+      const oldest = sessionVaults.keys().next().value;
+      if (oldest) sessionVaults.delete(oldest);
+    }
+    v = createPrivacyVault();
+    sessionVaults.set(keyId, v);
+  }
+  return v;
+}
 
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -87,7 +113,9 @@ export function inferProviderFromModel(model, activeProviders = [], store = null
 
   const clean = raw.toLowerCase().replace(/^models\//, "");
 
-  // 2. Active custom provider slug heuristics (e.g. deepseek-* -> deepseek, grok-* -> xai, mistral-* -> mistral)
+  // 2. Active custom provider slug heuristics (e.g. deepseek-* -> deepseek, grok-* -> xai, anthropic--* -> sap-ai-core, codex -> chatgpt)
+  if (clean.includes("--") && activeProviders.includes("sap-ai-core")) return "sap-ai-core";
+  if (clean.includes("codex") && activeProviders.includes("chatgpt")) return "chatgpt";
   if (clean.startsWith("deepseek") && activeProviders.includes("deepseek")) return "deepseek";
   if (clean.startsWith("grok") && activeProviders.includes("xai")) return "xai";
   if (
@@ -137,7 +165,9 @@ export function inferProviderFromModel(model, activeProviders = [], store = null
     clean.startsWith("whisper-") ||
     clean.startsWith("omni-moderation")
   ) {
-    if (activeProviders.length === 0 || activeProviders.includes("openai")) return "openai";
+    if (activeProviders.includes("openai")) return "openai";
+    if (activeProviders.includes("chatgpt")) return "chatgpt";
+    if (activeProviders.length === 0) return "openai";
   }
 
   return null;
@@ -203,6 +233,51 @@ function isNativeAnthropicHeader(req) {
   return Boolean(req.headers["anthropic-version"] || req.headers["anthropic-beta"]);
 }
 
+function maskHeaderMap(rawHeaders) {
+  const out = {};
+  const entries =
+    rawHeaders instanceof Headers
+      ? [...rawHeaders.entries()]
+      : Object.entries(rawHeaders || {});
+  for (const [k, v] of entries) {
+    if (v === undefined) continue;
+    const lower = k.toLowerCase();
+    const strVal = Array.isArray(v) ? v.join(", ") : String(v);
+    if (
+      lower === "authorization" ||
+      lower === "proxy-authorization" ||
+      lower === "x-api-key" ||
+      lower === "x-goog-api-key" ||
+      lower === "cookie"
+    ) {
+      out[lower] = lower === "authorization" && strVal.toLowerCase().startsWith("bearer ")
+        ? "Bearer ••••••••"
+        : "••••••••";
+    } else {
+      out[lower] = strVal;
+    }
+  }
+  return out;
+}
+
+const MAX_RAM_PAYLOAD_CHARS = 2_000_000;
+
+function buildPayloadPreview(bodyJson, rawBody) {
+  let str = "";
+  if (bodyJson && typeof bodyJson === "object") {
+    try {
+      str = JSON.stringify(bodyJson, null, 2);
+    } catch {}
+  } else if (rawBody && rawBody.length > 0) {
+    str = rawBody.toString("utf8");
+  }
+  if (!str) return null;
+  if (str.length > MAX_RAM_PAYLOAD_CHARS) {
+    return `${str.slice(0, MAX_RAM_PAYLOAD_CHARS)}\n… (${str.length.toLocaleString()} chars total)`;
+  }
+  return str;
+}
+
 function formatQuotaSnap(key) {
   if (!key) return { quotaRequests: null, quotaTokens: null };
   const rMax = key.quota.maxRequests === null ? "∞" : String(key.quota.maxRequests);
@@ -235,6 +310,8 @@ function modeForProvider(providerId, store, { openAiCompat = false } = {}) {
     return "openai";
   }
   const meta = store.getProvider(providerId);
+  if (meta?.protocol === "chatgpt") return "chatgpt";
+  if (meta?.protocol === "sap-ai-core") return "sap-ai-core";
   if (meta?.protocol === "anthropic") {
     return openAiCompat ? "anthropic-openai" : "anthropic-native";
   }
@@ -368,6 +445,12 @@ function mapOpenAiCompatRoute(provider, pathname, store) {
     };
   }
   const meta = store.getProvider(provider);
+  if (meta?.protocol === "chatgpt") {
+    return { provider, mode: "chatgpt", upstreamPath: `/v1${rest}` };
+  }
+  if (meta?.protocol === "sap-ai-core") {
+    return { provider, mode: "sap-ai-core", upstreamPath: `/v1${rest}` };
+  }
   if (provider === "anthropic" || meta?.protocol === "anthropic") {
     return {
       provider,
@@ -425,6 +508,42 @@ async function handleAggregatedModels(
       const meta = store.getProvider(provider);
       const realKey = keychain.getSecret(provider);
       if (!meta || !realKey) return { provider, ok: false, status: 503, models: [] };
+
+      if (meta.protocol === "chatgpt") {
+        const res = await fetchChatGptModels({ keychain, store, fetchImpl });
+        const normalized = (res.models || []).map((m) => ({
+          id: m.id,
+          object: "model",
+          created: 0,
+          owned_by: "chatgpt",
+        }));
+        if (res.ok) registerDiscoveredModels(provider, normalized.map((m) => m.id));
+        return {
+          provider,
+          targetUrl: "https://chatgpt.com/backend-api/codex/models",
+          ok: res.ok,
+          status: res.status || 200,
+          models: normalized,
+        };
+      }
+
+      if (meta.protocol === "sap-ai-core") {
+        const res = await fetchSapAiCoreModels({ keychain, fetchImpl });
+        const normalized = (res.models || []).map((m) => ({
+          id: m.id,
+          object: "model",
+          created: 0,
+          owned_by: "sap-ai-core",
+        }));
+        if (res.ok) registerDiscoveredModels(provider, normalized.map((m) => m.id));
+        return {
+          provider,
+          targetUrl: `${meta.baseUrl}/v2/lm/deployments`,
+          ok: res.ok,
+          status: res.status || 200,
+          models: normalized,
+        };
+      }
 
       let targetUrl;
       const headers = { accept: "application/json" };
@@ -558,7 +677,7 @@ export async function handleProxyRequest(
   req,
   res,
   url,
-  { store, keychain, fetchImpl = fetch, logger = null }
+  { store, keychain, fetchImpl = fetch, logger = null, outboundProxyEnabled = false }
 ) {
   const startedAt = Date.now();
   const method = (req.method || "GET").toUpperCase();
@@ -725,63 +844,207 @@ export async function handleProxyRequest(
     }
   }
 
-  const upstreamUrl = joinUpstreamUrl(providerMeta.baseUrl, upstreamPath, url.searchParams);
+  // Local Privacy & Secret Shield (only custom localhost providers like Ollama default to local bypass)
+  const isLocalProv = !providerMeta.builtIn && isLocalhostUrl(providerMeta.baseUrl);
+  const effectivePrivacy = resolveEffectivePrivacy(store.getPrivacy?.(), {
+    provider,
+    isLocalProvider: isLocalProv,
+    model: modelName,
+  });
 
-  const headers = new Headers();
-  for (const [k, v] of Object.entries(req.headers)) {
-    if (v === undefined) continue;
-    const lower = k.toLowerCase();
-    if (HOP_BY_HOP_HEADERS.has(lower)) continue;
-    if (STRIP_CLIENT_AUTH_HEADERS.has(lower)) continue;
-    if (Array.isArray(v)) {
-      for (const item of v) headers.append(k, item);
-    } else {
-      headers.set(k, v);
-    }
-  }
-
-  if (mode === "openai" || mode === "gemini-openai" || mode === "anthropic-openai") {
-    if (realKey !== "local") {
-      headers.set("authorization", `Bearer ${realKey}`);
-    }
-  } else if (mode === "anthropic-native") {
-    if (realKey !== "local") {
-      headers.set("x-api-key", realKey);
-    }
-    if (!headers.has("anthropic-version")) {
-      headers.set("anthropic-version", "2023-06-01");
-    }
-  } else if (mode === "gemini-native") {
-    headers.set("x-goog-api-key", realKey);
-  }
-
-  let upstreamRes;
-  try {
-    upstreamRes = await fetchImpl(upstreamUrl, {
-      method,
-      headers,
-      body: hasBody && body && body.length > 0 ? body : undefined,
-      redirect: "manual",
-    });
-  } catch (err) {
-    const msg = `Upstream ${provider} failed: ${err instanceof Error ? err.message : String(err)}`;
+  if (effectivePrivacy.requireOutboundProxy && !outboundProxyEnabled && !isLocalProv) {
+    const msg = `Privacy Shield blocked '${provider}': Outbound IP Proxy is required by policy but currently off.`;
+    store.recordPrivacyEvent?.({ blockedCategory: "ip_leak" });
     logger?.record({
       method,
       path: url.pathname,
       provider,
       mode,
-      upstreamUrl: upstreamUrl.toString(),
       model: modelName,
       keyId: vKey.id,
       keyName: vKey.name,
-      status: 502,
+      status: 503,
       durationMs: Date.now() - startedAt,
+      privacyBlocked: "ip_leak",
       error: msg,
       ...formatQuotaSnap(vKey),
     });
-    return sendJson(res, 502, {
-      error: { message: msg, type: "upstream_error" },
+    return sendJson(res, 503, {
+      error: { message: msg, type: "privacy_proxy_required" },
     });
+  }
+
+  const vault = getVaultForKey(vKey.id);
+  const captureDetails = Boolean(logger?.isDeepInspectActive?.());
+  let privacyMaskedCount = 0;
+  let privacyCategories = null;
+  let privacyInspection = null;
+
+  if (bodyJson && effectivePrivacy.active) {
+    const sanitized = await sanitizeRequestPayload(bodyJson, effectivePrivacy, vault, {
+      provider,
+      captureDetails,
+    });
+    if (sanitized.blocked) {
+      store.recordPrivacyEvent?.({ blockedCategory: sanitized.blocked.category });
+      logger?.record({
+        method,
+        path: url.pathname,
+        provider,
+        mode,
+        model: modelName,
+        keyId: vKey.id,
+        keyName: vKey.name,
+        status: 400,
+        durationMs: Date.now() - startedAt,
+        privacyBlocked: sanitized.blocked.category,
+        privacyCategories: [sanitized.blocked.category],
+        inspection: sanitized.details,
+        error: sanitized.blocked.message,
+        ...formatQuotaSnap(vKey),
+      });
+      return sendJson(res, 400, {
+        error: {
+          message: sanitized.blocked.message,
+          type: "privacy_shield_blocked",
+          category: sanitized.blocked.category,
+        },
+      });
+    }
+    if (sanitized.mutated) {
+      bodyJson = sanitized.bodyJson;
+      body = Buffer.from(JSON.stringify(bodyJson), "utf8");
+      privacyMaskedCount = sanitized.totalMasked;
+      if (privacyMaskedCount > 0) {
+        privacyCategories = Object.keys(sanitized.counts || {});
+        if (captureDetails && sanitized.details?.length) {
+          privacyInspection = sanitized.details;
+        }
+        store.recordPrivacyEvent?.({
+          maskedCount: privacyMaskedCount,
+          counts: sanitized.counts,
+        });
+      }
+    }
+  }
+
+  let upstreamUrl = joinUpstreamUrl(providerMeta.baseUrl, upstreamPath, url.searchParams);
+  let upstreamRes;
+  let httpTrace = null;
+
+  if (mode === "chatgpt" || mode === "sap-ai-core") {
+    if (captureDetails) {
+      const incoming = maskHeaderMap(req.headers);
+      const outbound = { authorization: "Bearer ••••••••", "content-type": "application/json" };
+      const stripped = Object.keys(incoming).filter(
+        (k) => !HOP_BY_HOP_HEADERS.has(k) && !STRIP_CLIENT_AUTH_HEADERS.has(k) && !(k in outbound)
+      );
+      httpTrace = {
+        incomingHeaders: incoming,
+        strippedHeaders: stripped,
+        outboundHeaders: outbound,
+        outboundPayload: buildPayloadPreview(bodyJson, body),
+      };
+    }
+    try {
+      const special =
+        mode === "chatgpt"
+          ? await callChatGptCodex({ bodyJson, upstreamPath, keychain, store, fetchImpl })
+          : await callSapAiCore({ bodyJson, upstreamPath, keychain, fetchImpl });
+      upstreamRes = special.response;
+      upstreamUrl = new URL(special.upstreamUrl);
+    } catch (err) {
+      const msg = `Upstream ${provider} failed: ${err instanceof Error ? err.message : String(err)}`;
+      logger?.record({
+        method,
+        path: url.pathname,
+        provider,
+        mode,
+        upstreamUrl: upstreamUrl.toString(),
+        model: modelName,
+        keyId: vKey.id,
+        keyName: vKey.name,
+        status: 502,
+        durationMs: Date.now() - startedAt,
+        httpTrace,
+        error: msg,
+        ...formatQuotaSnap(vKey),
+      });
+      return sendJson(res, 502, {
+        error: { message: msg, type: "upstream_error" },
+      });
+    }
+  } else {
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (v === undefined) continue;
+      const lower = k.toLowerCase();
+      if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+      if (STRIP_CLIENT_AUTH_HEADERS.has(lower)) continue;
+      if (Array.isArray(v)) {
+        for (const item of v) headers.append(k, item);
+      } else {
+        headers.set(k, v);
+      }
+    }
+
+    let strippedHeaders = [];
+    if (effectivePrivacy.stripClientHeaders && !isLocalProv) {
+      strippedHeaders = scrubOutboundHeaders(headers, { mode }) || [];
+    }
+
+    if (mode === "openai" || mode === "gemini-openai" || mode === "anthropic-openai") {
+      if (realKey !== "local") {
+        headers.set("authorization", `Bearer ${realKey}`);
+      }
+    } else if (mode === "anthropic-native") {
+      if (realKey !== "local") {
+        headers.set("x-api-key", realKey);
+      }
+      if (!headers.has("anthropic-version")) {
+        headers.set("anthropic-version", "2023-06-01");
+      }
+    } else if (mode === "gemini-native") {
+      headers.set("x-goog-api-key", realKey);
+    }
+
+    if (captureDetails) {
+      httpTrace = {
+        incomingHeaders: maskHeaderMap(req.headers),
+        strippedHeaders,
+        outboundHeaders: maskHeaderMap(headers),
+        outboundPayload: buildPayloadPreview(bodyJson, body),
+      };
+    }
+
+    try {
+      upstreamRes = await fetchImpl(upstreamUrl, {
+        method,
+        headers,
+        body: hasBody && body && body.length > 0 ? body : undefined,
+        redirect: "manual",
+      });
+    } catch (err) {
+      const msg = `Upstream ${provider} failed: ${err instanceof Error ? err.message : String(err)}`;
+      logger?.record({
+        method,
+        path: url.pathname,
+        provider,
+        mode,
+        upstreamUrl: upstreamUrl.toString(),
+        model: modelName,
+        keyId: vKey.id,
+        keyName: vKey.name,
+        status: 502,
+        durationMs: Date.now() - startedAt,
+        httpTrace,
+        error: msg,
+        ...formatQuotaSnap(vKey),
+      });
+      return sendJson(res, 502, {
+        error: { message: msg, type: "upstream_error" },
+      });
+    }
   }
 
   const resHeaders = {};
@@ -790,6 +1053,14 @@ export async function handleProxyRequest(
     resHeaders[k] = v;
   }
   resHeaders["x-llmp-provider"] = provider;
+  if (privacyMaskedCount > 0) {
+    resHeaders["x-llmp-privacy-masked"] = String(privacyMaskedCount);
+  }
+
+  const shouldRehydrate =
+    Boolean(effectivePrivacy.rehydrate) &&
+    upstreamRes.status < 400 &&
+    vault.reverseMap.size > 0;
 
   const contentType = (upstreamRes.headers.get("content-type") || "").toLowerCase();
   const isSse = contentType.includes("text/event-stream");
@@ -797,6 +1068,7 @@ export async function handleProxyRequest(
   if (isSse && upstreamRes.body) {
     res.writeHead(upstreamRes.status, resHeaders);
     const tracker = createSseUsageTracker(provider);
+    const sseRehydrator = shouldRehydrate ? createSseRehydrator(vault.reverseMap) : null;
     const decoder = new TextDecoder();
     const reader = upstreamRes.body.getReader();
 
@@ -804,10 +1076,25 @@ export async function handleProxyRequest(
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        res.write(value);
-        tracker.push(decoder.decode(value, { stream: true }));
+        const chunkText = decoder.decode(value, { stream: true });
+        tracker.push(chunkText);
+        if (sseRehydrator) {
+          const rehydrated = sseRehydrator.push(chunkText);
+          if (rehydrated) res.write(rehydrated);
+        } else {
+          res.write(value);
+        }
       }
-      tracker.push(decoder.decode());
+      const tailText = decoder.decode();
+      tracker.push(tailText);
+      if (sseRehydrator) {
+        if (tailText) {
+          const r = sseRehydrator.push(tailText);
+          if (r) res.write(r);
+        }
+        const flushed = sseRehydrator.flush();
+        if (flushed) res.write(flushed);
+      }
     } finally {
       res.end();
       const usage = tracker.finish();
@@ -828,21 +1115,31 @@ export async function handleProxyRequest(
         stream: true,
         ...usage,
         costUsd,
+        privacyMasked: privacyMaskedCount,
+        privacyCategories,
+        inspection: privacyInspection,
+        httpTrace,
         ...formatQuotaSnap(refreshed),
       });
     }
     return;
   }
 
-  const buf = Buffer.from(await upstreamRes.arrayBuffer());
-  resHeaders["content-length"] = String(buf.length);
-  res.writeHead(upstreamRes.status, resHeaders);
-  res.end(buf);
-
+  let buf = Buffer.from(await upstreamRes.arrayBuffer());
   const text = contentType.includes("json") || upstreamRes.status >= 400 ? buf.toString("utf8") : "";
   const usage = contentType.includes("json")
     ? extractUsageFromJson(provider, text)
     : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+
+  if (shouldRehydrate && contentType.includes("json") && text) {
+    const rehydratedJson = rehydrateJsonResponseText(text, vault.reverseMap);
+    buf = Buffer.from(rehydratedJson, "utf8");
+  }
+
+  resHeaders["content-length"] = String(buf.length);
+  res.writeHead(upstreamRes.status, resHeaders);
+  res.end(buf);
+
   const costUsd = estimateCostUsd(provider, modelName, usage);
   store.recordUsage(vKey.id, provider, { ...usage, costUsd });
   const refreshed = store.findVirtualKeyById(vKey.id);
@@ -860,6 +1157,10 @@ export async function handleProxyRequest(
     stream: false,
     ...usage,
     costUsd,
+    privacyMasked: privacyMaskedCount,
+    privacyCategories,
+    inspection: privacyInspection,
+    httpTrace,
     error: extractErrorSummary(upstreamRes.status, text),
     ...formatQuotaSnap(refreshed),
   });

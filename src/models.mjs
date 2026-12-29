@@ -1,3 +1,6 @@
+import { fetchChatGptModels } from "./auth-chatgpt.mjs";
+import { fetchSapAiCoreModels } from "./auth-sap-aicore.mjs";
+
 // In-memory cache mapping discovered model ID -> custom provider ID
 const discoveredModelOwners = new Map();
 
@@ -23,8 +26,9 @@ export function joinUpstreamUrl(baseUrl, upstreamPath, searchParams) {
   const base = String(baseUrl).replace(/\/+$/, "");
   let suffix = upstreamPath.startsWith("/") ? upstreamPath : `/${upstreamPath}`;
 
-  // Avoid duplicate `/v1/v1` when baseUrl already ends with `/v1` (e.g. https://openrouter.ai/api/v1)
-  if (base.endsWith("/v1") && (suffix === "/v1" || suffix.startsWith("/v1/"))) {
+  // Avoid duplicate `/v1/v1` or `/v4/v1` or `/gateway/v1` when baseUrl already carries a versioned/gateway path
+  const baseHasApiPrefix = /(?:\/v\d+(?:beta|alpha)?|\/openai|\/gateway)$/i.test(base);
+  if (baseHasApiPrefix && (suffix === "/v1" || suffix.startsWith("/v1/"))) {
     suffix = suffix.slice(3) || "/";
   }
 
@@ -55,6 +59,18 @@ export async function fetchProviderModels(providerId, { store, keychain, fetchIm
 
   const start = Date.now();
   const protocol = meta.protocol || (providerId === "gemini" ? "gemini" : providerId === "anthropic" ? "anthropic" : "openai");
+
+  if (protocol === "chatgpt") {
+    const res = await fetchChatGptModels({ keychain, store, fetchImpl });
+    if (res.ok) registerDiscoveredModels(providerId, res.models.map((m) => m.id));
+    return res;
+  }
+
+  if (protocol === "sap-ai-core") {
+    const res = await fetchSapAiCoreModels({ keychain, fetchImpl, forceRefresh: true });
+    if (res.ok) registerDiscoveredModels(providerId, res.models.map((m) => m.id));
+    return res;
+  }
 
   try {
     if (protocol === "gemini") {

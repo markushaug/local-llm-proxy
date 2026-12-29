@@ -12,6 +12,7 @@ BUILD_TMP="$SCRIPT_DIR/.build"
 
 ARCH="$(uname -m)"
 TARGET="${ARCH}-apple-macos14.0"
+APP_VERSION="$(node -p "JSON.parse(require('fs').readFileSync('$PROJECT_DIR/package.json', 'utf8')).version")"
 
 if [[ "${RELEASE_BUILD:-0}" == "1" ]]; then
   NODE_BIN=""
@@ -29,9 +30,9 @@ mkdir -p "$MACOS_DIR" "$RUNTIME_DIR/src" "$RUNTIME_DIR/bin" "$BUILD_TMP"
 /usr/bin/iconutil -c icns "$BUILD_TMP/AppIcon.iconset" -o "$RESOURCES_DIR/AppIcon.icns"
 rm -rf "$BUILD_TMP"
 
-# 2. Bundle zero-dependency Node runtime (~80 KB) so the .app and Homebrew Cask `llmp` binary work standalone
+# 2. Bundle zero-dependency Node runtime (including subdirectories) so the .app and Homebrew Cask `llmp` binary work standalone
 cp "$PROJECT_DIR/package.json" "$RUNTIME_DIR/package.json"
-cp "$PROJECT_DIR"/src/*.mjs "$RUNTIME_DIR/src/"
+cp -R "$PROJECT_DIR/src/." "$RUNTIME_DIR/src/"
 cp "$PROJECT_DIR/bin/llmp.mjs" "$RUNTIME_DIR/bin/llmp.mjs"
 chmod +x "$RUNTIME_DIR/bin/llmp.mjs"
 
@@ -54,9 +55,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${APP_VERSION}</string>
   <key>NSHumanReadableCopyright</key>
   <string>MIT License · © 2026 Markus Haug (haugmarkus.com · @markushaug_)</string>
   <key>LSMinimumSystemVersion</key>
@@ -73,7 +74,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 </plist>
 EOF
 
-# 4. Compile native macOS companion binary
+# 4. Compile native macOS companion binary & on-device Apple NaturalLanguage NER helper
 CODESIGN_ID="${CODESIGN_IDENTITY:--}"
 CODESIGN_FLAGS=(--force --deep --sign "$CODESIGN_ID")
 if [[ "$CODESIGN_ID" != "-" ]]; then
@@ -83,18 +84,27 @@ fi
 /usr/bin/swiftc \
   -O \
   -target "$TARGET" \
+  -framework Foundation \
+  -framework NaturalLanguage \
+  "$SCRIPT_DIR/PrivacyNER.swift" \
+  -o "$MACOS_DIR/PrivacyNER"
+
+/usr/bin/swiftc \
+  -O \
+  -target "$TARGET" \
   -parse-as-library \
   -framework AppKit \
   -framework SwiftUI \
   -framework Security \
-  "$SCRIPT_DIR/UpdateChecker.swift" \
-  "$SCRIPT_DIR/CompanionApp.swift" \
+  "$SCRIPT_DIR"/Sources/*.swift \
   -o "$MACOS_DIR/LocalLLMProxy"
 
 if [[ "$CODESIGN_ID" != "-" ]]; then
+  /usr/bin/codesign --force --sign "$CODESIGN_ID" --options runtime --timestamp "$MACOS_DIR/PrivacyNER"
   /usr/bin/codesign "${CODESIGN_FLAGS[@]}" "$APP_DIR"
   /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 else
+  /usr/bin/codesign "${CODESIGN_FLAGS[@]}" "$MACOS_DIR/PrivacyNER" >/dev/null 2>&1 || true
   /usr/bin/codesign "${CODESIGN_FLAGS[@]}" "$APP_DIR" >/dev/null 2>&1 || true
 fi
 

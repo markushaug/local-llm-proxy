@@ -3,6 +3,7 @@ import https from "node:https";
 import net from "node:net";
 import { Readable } from "node:stream";
 import tls from "node:tls";
+import zlib from "node:zlib";
 
 const SUPPORTED_PROTOCOLS = new Set(["http:", "https:", "socks5:", "socks5h:"]);
 
@@ -309,6 +310,82 @@ export function createTunneledFetch(proxyUrl) {
   };
 }
 
+const sharedHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 64 });
+const sharedHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64 });
+
+function normalizeBodyBuffer(body) {
+  if (body === undefined || body === null) return null;
+  if (Buffer.isBuffer(body)) return body;
+  if (body instanceof Uint8Array) return Buffer.from(body);
+  if (typeof body === "string") return Buffer.from(body, "utf8");
+  return Buffer.from(String(body), "utf8");
+}
+
+/**
+ * Direct `node:http` / `node:https` fetch that sends ONLY explicit headers on the wire
+ * (zero Undici `user-agent: node`, `sec-fetch-mode: cors`, or `accept-language: *` injection).
+ */
+export function createDirectFetch() {
+  return async function directFetch(input, init = {}, _depth = 0) {
+    const targetUrl = input instanceof URL ? input : new URL(String(input));
+    const isHttpsTarget = targetUrl.protocol === "https:";
+    const targetHost = targetUrl.hostname;
+    const targetPort = targetUrl.port ? Number(targetUrl.port) : isHttpsTarget ? 443 : 80;
+    const method = (init.method || "GET").toUpperCase();
+
+    const outHeaders = {};
+    if (init.headers) {
+      const h = new Headers(init.headers);
+      for (const [k, v] of h.entries()) {
+        outHeaders[k] = v;
+      }
+    }
+    if (!outHeaders["host"]) {
+      outHeaders["host"] = targetUrl.host;
+    }
+
+    const bodyBuf = normalizeBodyBuffer(init.body);
+    if (bodyBuf !== null && !outHeaders["content-length"]) {
+      outHeaders["content-length"] = String(bodyBuf.length);
+    }
+
+    const res = await sendNodeRequest(
+      isHttpsTarget ? https : http,
+      {
+        hostname: targetHost,
+        port: targetPort,
+        method,
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        headers: outHeaders,
+        agent: isHttpsTarget ? sharedHttpsAgent : false,
+      },
+      bodyBuf,
+      init.signal
+    );
+
+    if (
+      init.redirect !== "manual" &&
+      _depth < 5 &&
+      (res.status === 301 || res.status === 302 || res.status === 303 || res.status === 307 || res.status === 308)
+    ) {
+      const loc = res.headers.get("location");
+      if (loc) {
+        try {
+          await res.arrayBuffer();
+        } catch {}
+        const nextUrl = new URL(loc, targetUrl);
+        const nextInit =
+          res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")
+            ? { ...init, method: "GET", body: undefined }
+            : init;
+        return directFetch(nextUrl, nextInit, _depth + 1);
+      }
+    }
+
+    return res;
+  };
+}
+
 function sendNodeRequest(mod, options, bodyBuf, signal) {
   return new Promise((resolve, reject) => {
     const req = mod.request(options, (res) => {
@@ -322,10 +399,27 @@ function sendNodeRequest(mod, options, bodyBuf, signal) {
         }
       }
       const status = res.statusCode || 502;
-      const bodyStream =
-        status === 204 || status === 304 || options.method === "HEAD"
-          ? null
-          : Readable.toWeb(res);
+      const noBody = status === 204 || status === 304 || options.method === "HEAD";
+
+      let stream = res;
+      if (!noBody) {
+        const enc = String(res.headers["content-encoding"] || "").toLowerCase().trim();
+        if (enc === "gzip" || enc === "x-gzip") {
+          stream = res.pipe(zlib.createGunzip());
+          resHeaders.delete("content-encoding");
+          resHeaders.delete("content-length");
+        } else if (enc === "deflate") {
+          stream = res.pipe(zlib.createInflate());
+          resHeaders.delete("content-encoding");
+          resHeaders.delete("content-length");
+        } else if (enc === "br") {
+          stream = res.pipe(zlib.createBrotliDecompress());
+          resHeaders.delete("content-encoding");
+          resHeaders.delete("content-length");
+        }
+      }
+
+      const bodyStream = noBody ? null : Readable.toWeb(stream);
 
       resolve(
         new Response(bodyStream, {

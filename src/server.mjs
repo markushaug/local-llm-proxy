@@ -3,6 +3,13 @@ import fs from "node:fs";
 import http from "node:http";
 import { pathToFileURL } from "node:url";
 import {
+  CHATGPT_CODEX_BASE_URL,
+  getChatGptLoginStatus,
+  startChatGptOAuthLogin,
+  tryReadCodexCliAuth,
+} from "./auth-chatgpt.mjs";
+import { parseSapServiceKey, sapKeyHint } from "./auth-sap-aicore.mjs";
+import {
   createMacKeychain,
   KNOWN_PROVIDER_PRESETS,
   maskSecret,
@@ -10,8 +17,16 @@ import {
 } from "./keychain.mjs";
 import { createActivityLogger } from "./logger.mjs";
 import { fetchProviderModels, joinUpstreamUrl } from "./models.mjs";
+import { closeNerWorker } from "./ner-bridge.mjs";
+import { getFullProviderCatalog } from "./provider-catalog.mjs";
+import {
+  createPrivacyVault,
+  resolveEffectivePrivacy,
+  sanitizeText,
+  scanSensitiveSpans,
+} from "./privacy.mjs";
 import { createStore, isLocalhostUrl, OUTBOUND_PROXY_KEY, writeRuntimeInfo } from "./store.mjs";
-import { createTunneledFetch, maskProxyUrl, parseOutboundProxyUrl } from "./tunnel.mjs";
+import { createDirectFetch, createTunneledFetch, maskProxyUrl, parseOutboundProxyUrl } from "./tunnel.mjs";
 import { handleProxyRequest, isProxyPath } from "./proxy.mjs";
 
 function sendJson(res, status, payload) {
@@ -69,6 +84,19 @@ async function runProviderConnectionTest(providerId, store, keychain, fetchImpl)
   const protocol =
     meta.protocol ||
     (providerId === "gemini" ? "gemini" : providerId === "anthropic" ? "anthropic" : "openai");
+
+  if (protocol === "chatgpt" || protocol === "sap-ai-core") {
+    const res = await fetchProviderModels(providerId, { store, keychain, fetchImpl });
+    return {
+      ok: res.ok,
+      status: res.status || (res.ok ? 200 : 502),
+      durationMs: res.durationMs,
+      modelCount: res.count || 0,
+      message: res.ok
+        ? `OK · ${res.count} models (${res.durationMs}ms)`
+        : res.error || "Connection failed",
+    };
+  }
 
   let url;
   const headers = { accept: "application/json" };
@@ -130,7 +158,7 @@ export function createProxyServer({
   store = createStore(),
   keychain = createMacKeychain(),
   logger = createActivityLogger({ dataDir: store.dataDir }),
-  fetchImpl = fetch,
+  fetchImpl = createDirectFetch(),
   port = Number(process.env.PORT) || 8787,
   requireAdminToken = true,
 } = {}) {
@@ -152,9 +180,51 @@ export function createProxyServer({
 
     const existing = store.getProvider(providerId);
     const preset = KNOWN_PROVIDER_PRESETS[providerId];
+    const effectiveProtocol = body.protocol ?? existing?.protocol ?? preset?.protocol;
+
+    // SAP AI Core service key JSON handling
+    if (providerId === "sap-ai-core" || effectiveProtocol === "sap-ai-core") {
+      const rawJson = body.serviceKeyJson ?? body.apiKey;
+      const resourceGroup =
+        typeof body.resourceGroup === "string" && body.resourceGroup.trim()
+          ? body.resourceGroup.trim()
+          : undefined;
+
+      if (rawJson !== undefined && String(rawJson).trim() !== "") {
+        const parsed = parseSapServiceKey(String(rawJson));
+        const storedObj = JSON.parse(String(rawJson));
+        if (resourceGroup) storedObj.resourceGroup = resourceGroup;
+        const normalizedParsed = parseSapServiceKey(JSON.stringify(storedObj));
+        keychain.setSecret(providerId, JSON.stringify(storedObj));
+        store.upsertProvider(providerId, {
+          label: body.label || existing?.label || "SAP AI Core",
+          baseUrl: normalizedParsed.aiApiUrl,
+          protocol: "sap-ai-core",
+          keyHint: sapKeyHint(normalizedParsed),
+        });
+        return providerId;
+      }
+
+      if (resourceGroup && keychain.hasSecret(providerId)) {
+        const curRaw = keychain.getSecret(providerId);
+        const storedObj = JSON.parse(curRaw);
+        storedObj.resourceGroup = resourceGroup;
+        const normalizedParsed = parseSapServiceKey(JSON.stringify(storedObj));
+        keychain.setSecret(providerId, JSON.stringify(storedObj));
+        store.upsertProvider(providerId, {
+          label: body.label || existing?.label || "SAP AI Core",
+          baseUrl: normalizedParsed.aiApiUrl,
+          protocol: "sap-ai-core",
+          keyHint: sapKeyHint(normalizedParsed),
+        });
+        return providerId;
+      }
+
+      throw new Error("Provide SAP AI Core service key JSON");
+    }
+
     const effectiveUrl = body.baseUrl ?? existing?.baseUrl ?? preset?.baseUrl;
     const effectiveLabel = body.label ?? existing?.label ?? preset?.label;
-    const effectiveProtocol = body.protocol ?? existing?.protocol ?? preset?.protocol;
 
     let secret = body.apiKey !== undefined ? String(body.apiKey).trim() : null;
     if (secret === "" && effectiveUrl && isLocalhostUrl(effectiveUrl)) {
@@ -201,11 +271,13 @@ export function createProxyServer({
 
       // 2. LLM Proxy routes (including dynamic custom provider prefixes)
       if (isProxyPath(pathname, store)) {
+        const outboundCfg = store.getOutboundProxy(keychain);
         return await handleProxyRequest(req, res, url, {
           store,
           keychain,
           fetchImpl: resolveUpstreamFetch(),
           logger,
+          outboundProxyEnabled: outboundCfg.enabled,
         });
       }
 
@@ -218,10 +290,88 @@ export function createProxyServer({
         if (method === "GET" && pathname === "/_llmp/state") {
           return sendJson(res, 200, {
             pid: process.pid,
+            configYamlPath: store.configYamlPath,
             providers: store.getProviders(keychain),
             outboundProxy: store.getOutboundProxy(keychain),
+            privacy: store.getPrivacy(),
+            privacyStats: store.getPrivacyStats(),
+            deepInspect: logger.getDeepInspectStatus(),
             virtualKeys: store.listVirtualKeys(),
-            recentActivity: logger.list(40),
+            recentActivity: logger.list(60),
+          });
+        }
+
+        if (pathname === "/_llmp/debug-inspect") {
+          if (method === "GET") {
+            return sendJson(res, 200, logger.getDeepInspectStatus());
+          }
+          if (method === "POST") {
+            const body = await readJsonBody(req);
+            return sendJson(res, 200, logger.setDeepInspectMinutes(body.minutes ?? 0));
+          }
+        }
+
+        const actItemMatch = pathname.match(/^\/_llmp\/activity\/(req_[a-f0-9]+)$/);
+        if (actItemMatch && method === "DELETE") {
+          const deleted = logger.deleteById(actItemMatch[1]);
+          if (!deleted) return sendJson(res, 404, { error: "Log entry not found" });
+          return sendJson(res, 200, { ok: true });
+        }
+
+        if (pathname === "/_llmp/privacy") {
+          if (method === "GET") {
+            return sendJson(res, 200, {
+              privacy: store.getPrivacy(),
+              privacyStats: store.getPrivacyStats(),
+              configYamlPath: store.configYamlPath,
+            });
+          }
+          if (method === "PUT" || method === "PATCH") {
+            const body = await readJsonBody(req);
+            const updated = store.updatePrivacy(body);
+            return sendJson(res, 200, {
+              privacy: updated,
+              privacyStats: store.getPrivacyStats(),
+            });
+          }
+        }
+
+        if (method === "POST" && pathname === "/_llmp/privacy/preview") {
+          const body = await readJsonBody(req);
+          const sampleText = String(body.text || "");
+          const providerId = body.provider ? normalizeProviderId(String(body.provider)) : null;
+          const provMeta = providerId ? store.getProvider(providerId) : null;
+          const t0 = performance.now();
+
+          const basePrivacy = body.overridePrivacy || store.getPrivacy();
+          const effective = resolveEffectivePrivacy(basePrivacy, {
+            provider: providerId,
+            isLocalProvider: provMeta ? !provMeta.builtIn && isLocalhostUrl(provMeta.baseUrl) : false,
+            model: body.model || null,
+          });
+          // For previewing detections even when secrets="block", compute both spans and masked preview
+          const previewPolicy = {
+            ...effective,
+            detectors: {
+              ...effective.detectors,
+              secrets: effective.detectors?.secrets === "block" ? "redact" : effective.detectors?.secrets,
+            },
+          };
+          const scratchVault = createPrivacyVault();
+          const [rawSpans, maskedPreview] = await Promise.all([
+            scanSensitiveSpans(sampleText, effective),
+            sanitizeText(sampleText, previewPolicy, scratchVault),
+          ]);
+          const blockedSpan = rawSpans.find((s) => s.action === "block") || null;
+          const durationMs = Math.round((performance.now() - t0) * 100) / 100;
+
+          return sendJson(res, 200, {
+            sanitized: maskedPreview.text,
+            counts: maskedPreview.counts,
+            totalDetected: rawSpans.length,
+            wouldBlock: Boolean(blockedSpan),
+            blockedCategory: blockedSpan?.category || null,
+            durationMs,
           });
         }
 
@@ -315,6 +465,50 @@ export function createProxyServer({
               error: err instanceof Error ? err.message : String(err),
             });
           }
+        }
+
+        if (method === "POST" && pathname === "/_llmp/oauth/chatgpt/start") {
+          const started = await startChatGptOAuthLogin({
+            keychain,
+            store,
+            fetchImpl: resolveUpstreamFetch(),
+          });
+          // Avoid unhandled rejection if caller polls status instead of awaiting
+          started.waitForCompletion.catch(() => {});
+          return sendJson(res, 200, { ok: true, authorizeUrl: started.authorizeUrl });
+        }
+
+        if (method === "GET" && pathname === "/_llmp/oauth/chatgpt/status") {
+          return sendJson(res, 200, {
+            ...getChatGptLoginStatus(),
+            configured: keychain.hasSecret("chatgpt"),
+          });
+        }
+
+        if (method === "POST" && pathname === "/_llmp/oauth/chatgpt/import-codex") {
+          const found = tryReadCodexCliAuth();
+          if (!found) {
+            return sendJson(res, 404, { error: "No ~/.codex/auth.json session found" });
+          }
+          keychain.setSecret("chatgpt", JSON.stringify(found));
+          const hint = found.email || (found.plan ? `ChatGPT ${found.plan}` : "ChatGPT OAuth");
+          store.upsertProvider("chatgpt", {
+            label: "ChatGPT",
+            baseUrl: CHATGPT_CODEX_BASE_URL,
+            protocol: "chatgpt",
+            keyHint: hint,
+          });
+          return sendJson(res, 200, { ok: true, email: hint });
+        }
+
+        if (method === "GET" && pathname === "/_llmp/provider-catalog") {
+          const refresh = url.searchParams.get("refresh") === "1";
+          const items = await getFullProviderCatalog({
+            dataDir: store.dataDir,
+            forceRefresh: refresh,
+            fetchImpl: resolveUpstreamFetch(),
+          });
+          return sendJson(res, 200, { count: items.length, items });
         }
 
         if (method === "POST" && pathname === "/_llmp/providers") {
@@ -462,10 +656,14 @@ if (isMain) {
 
   for (const sig of ["SIGINT", "SIGTERM"]) {
     process.on(sig, () => {
+      closeNerWorker();
       removePidFile();
       server.close(() => process.exit(0));
       setTimeout(() => process.exit(0), 1000).unref();
     });
   }
-  process.on("exit", removePidFile);
+  process.on("exit", () => {
+    closeNerWorker();
+    removePidFile();
+  });
 }

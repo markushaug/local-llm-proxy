@@ -1,9 +1,9 @@
 {
   "name": "local-llm-proxy",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "license": "MIT",
-  "description": "Minimal local LLM proxy for macOS — Keychain secrets, virtual API tokens, per-key quotas, cost tracking, outbound IP proxy, and native menu bar companion.",
+  "description": "Zero-dependency local LLM proxy for macOS — Keychain secrets, ChatGPT OAuth, 300+ providers, virtual tokens, quotas, zero-trust header/EXIF scrubbing, and sub-millisecond PII & secret masking.",
   "author": {
     "name": "Markus Haug",
     "email": "mh@haugmarkus.com",
@@ -32,8 +32,8 @@
   "files": [
     "bin/",
     "src/",
-    "macos/CompanionApp.swift",
-    "macos/UpdateChecker.swift",
+    "macos/Sources/",
+    "macos/PrivacyNER.swift",
     "macos/GenerateIcon.swift",
     "macos/build.sh",
     "README.md",

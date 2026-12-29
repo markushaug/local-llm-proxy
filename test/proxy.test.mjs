@@ -549,3 +549,670 @@ test("custom providers (e.g. Groq / OpenRouter / Ollama) work via /v1, <id>/<mod
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("state-of-the-art local PII & secret shield: Luhn/Mod-97 validation, secret block, streaming SSE rehydration, and two-way config.yaml sync", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "llmp-privacy-"));
+  const upstreamPayloads = [];
+  const upstreamHeaders = [];
+
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const bodyText = Buffer.concat(chunks).toString("utf8");
+    const parsed = bodyText ? JSON.parse(bodyText) : {};
+    upstreamPayloads.push(parsed);
+    upstreamHeaders.push(req.headers);
+
+    const msgContent = parsed.messages?.[0]?.content || "";
+
+    if (parsed.stream) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      // Deliberately split `user_1@anon.local` and `ProjectAtlas` across SSE chunk boundaries!
+      res.write('data: {"id":"1","choices":[{"index":0,"delta":{"content":"Replying to user_1@an"}}]}\n\n');
+      res.write('data: {"id":"1","choices":[{"index":0,"delta":{"content":"on.local about ProjectAt"}}]}\n\n');
+      res.write('data: {"id":"1","choices":[{"index":0,"delta":{"content":"las IBAN DE00ANON00000000000001"},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":12,"total_tokens":27}}\n\n');
+      res.write("data: [DONE]\n\n");
+      return res.end();
+    }
+
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "chatcmpl-priv",
+        choices: [{ index: 0, message: { role: "assistant", content: `Echo: ${msgContent}` } }],
+        usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+      })
+    );
+  });
+
+  const upstreamUrl = await listen(upstream);
+  const store = createStore({ dataDir: tmpDir });
+  const keychain = createMemoryKeychain();
+  keychain.setSecret("gemini", "AIza-real-secret-for-test-1234567890123");
+  store.updateProviderMeta("gemini", { baseUrl: upstreamUrl, keyHint: "AIza…0123" });
+
+  // Configure custom alias `AcmeBank` -> `ProjectAtlas`
+  store.updatePrivacy({
+    preset: "standard",
+    aliases: { AcmeBank: "ProjectAtlas" },
+  });
+
+  const { token } = store.mintVirtualKey({ name: "agent", allowedProviders: ["gemini"] });
+  const proxy = createProxyServer({ store, keychain });
+  const proxyUrl = await listen(proxy);
+
+  try {
+    // 1. Secret Leak Firewall BLOCKS real API keys before anything reaches upstream!
+    const leakRes = await fetch(`${proxyUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "gemini-2.5-flash",
+        messages: [
+          {
+            role: "user",
+            content: "Here is my key sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+          },
+        ],
+      }),
+    });
+    assert.equal(leakRes.status, 400);
+    const leakErr = await leakRes.json();
+    assert.equal(leakErr.error.type, "privacy_shield_blocked");
+    assert.equal(upstreamPayloads.length, 0); // Zero bytes sent upstream!
+
+    // 2. False-positive traps (placeholder password, source-code expressions, invalid-checksum IBAN, non-Luhn 16-digit order ID) pass through untouched!
+    const fpRes = await fetch(`${proxyUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "x-stainless-os": "MacOS",
+        "x-title": "Cursor",
+      },
+      body: JSON.stringify({
+        model: "gemini-2.5-flash",
+        user: "tracking-user-id-99",
+        messages: [
+          {
+            role: "user",
+            content:
+              'password = "changeme" apiKey = NSPasteboard.general.string(forType: .string) secret = process.env.APP_SECRET order 1234567890123452 fake DE00123456789012345678',
+          },
+        ],
+      }),
+    });
+    assert.equal(fpRes.status, 200);
+    assert.equal(
+      upstreamPayloads[0].messages[0].content,
+      'password = "changeme" apiKey = NSPasteboard.general.string(forType: .string) secret = process.env.APP_SECRET order 1234567890123452 fake DE00123456789012345678'
+    );
+    // SDK telemetry headers & `user` tracking field were scrubbed!
+    assert.equal(upstreamHeaders[0]["x-stainless-os"], undefined);
+    assert.equal(upstreamHeaders[0]["x-title"], undefined);
+    assert.equal(upstreamPayloads[0].user, undefined);
+
+    // 3. Valid PII (email, ISO 7064 Mod-97 IBAN, custom alias) is masked outbound AND rehydrated across fragmented SSE chunks!
+    const sseRes = await fetch(`${proxyUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "gemini-2.5-flash",
+        stream: true,
+        messages: [
+          {
+            role: "user",
+            content: "Pay alice@client.de at AcmeBank IBAN DE89370400440532013000",
+          },
+        ],
+      }),
+    });
+    assert.equal(sseRes.status, 200);
+    assert.equal(sseRes.headers.get("x-llmp-privacy-masked"), "3");
+
+    // Verify upstream NEVER saw alice@client.de, AcmeBank, or real IBAN!
+    const sentPrompt = upstreamPayloads[1].messages[0].content;
+    assert.equal(sentPrompt.includes("alice@client.de"), false);
+    assert.equal(sentPrompt.includes("AcmeBank"), false);
+    assert.equal(sentPrompt.includes("DE89370400440532013000"), false);
+    assert.ok(sentPrompt.includes("user_1@anon.local"));
+    assert.ok(sentPrompt.includes("ProjectAtlas"));
+
+    // Verify fragmented SSE chunks rehydrated back to real values for the local client!
+    const sseText = await sseRes.text();
+    const combinedDelta = sseText
+      .split("\n")
+      .filter((l) => l.startsWith("data: {"))
+      .map((l) => JSON.parse(l.slice(6)).choices?.[0]?.delta?.content || "")
+      .join("");
+    assert.equal(
+      combinedDelta,
+      "Replying to alice@client.de about AcmeBank IBAN DE89370400440532013000"
+    );
+
+    // 4. Live preview benchmark endpoint runs in single-digit milliseconds
+    const prevRes = await fetch(`${proxyUrl}/_llmp/privacy/preview`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-llmp-admin": store.getAdminToken(),
+      },
+      body: JSON.stringify({
+        text: "Email bob@corp.com IBAN DE89370400440532013000 key sk-ant-api03-1234567890abcdefghij123456",
+      }),
+    });
+    assert.equal(prevRes.status, 200);
+    const prevJson = await prevRes.json();
+    assert.equal(prevJson.totalDetected, 3);
+    assert.equal(prevJson.wouldBlock, true);
+    assert.ok(prevJson.durationMs < 25);
+
+    // 5. Editing `config.yaml` directly on disk hot-reloads policy automatically!
+    const yamlPath = path.join(tmpDir, "config.yaml");
+    assert.equal(fs.existsSync(yamlPath), true);
+    await new Promise((r) => setTimeout(r, 20));
+    fs.writeFileSync(
+      yamlPath,
+      "version: 1\nprivacy:\n  mode: off\n",
+      { mode: 0o600 }
+    );
+    assert.equal(store.getPrivacy().mode, "off");
+  } finally {
+    await close(proxy);
+    await close(upstream);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("SSE holdback rehydrator flushes partial prefixes on Anthropic content_block_stop, Gemini finishReason, and OpenAI tool_calls, plus Apple NER & block cache", async () => {
+  const { createPrivacyVault, createSseRehydrator, resolveEffectivePrivacy, sanitizeText } = await import(
+    "../src/privacy/index.mjs"
+  );
+
+  const vault = createPrivacyVault();
+  vault.mintSurrogate("email", "alice@client.de"); // mints `user_1@anon.local`
+  vault.mintSurrogate("alias", "AcmeBank", "ProjectAtlas");
+
+  // 1. Anthropic SSE stream ending with literal word "user" (proper prefix of `user_1@anon.local`)
+  const ant = createSseRehydrator(vault.reverseMap);
+  const antChunk1 = ant.push(
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello current user"}}\n\n'
+  );
+  // "user" is held back until next token or content_block_stop
+  assert.ok(antChunk1.includes('"Hello current "'));
+  const antChunk2 = ant.push('event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n');
+  assert.ok(antChunk2.includes('"text":"user"'));
+
+  // 2. Gemini SSE stream ending with "Project" (proper prefix of `ProjectAtlas`) on `finishReason: "STOP"`
+  const gem = createSseRehydrator(vault.reverseMap);
+  const gemOut = gem.push(
+    'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Saved to Project"}]},"finishReason":"STOP"}]}\n\n'
+  );
+  assert.ok(gemOut.includes('"Saved to Project"'));
+
+  // 3. OpenAI tool_calls arguments split across chunks + trailing prefix flush on `finish_reason`
+  const oa = createSseRehydrator(vault.reverseMap);
+  const oa1 = oa.push(
+    'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"to\\":\\"user_1@an"}}]}}]}\n\n'
+  );
+  const oa2 = oa.push(
+    'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"on.local\\",\\"note\\":\\"for user"}}]},"finish_reason":"tool_calls"}]}\n\n'
+  );
+  const argsJoined = [oa1, oa2]
+    .join("\n")
+    .split("\n")
+    .filter((l) => l.startsWith("data: {"))
+    .map((l) => JSON.parse(l.slice(6)).choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments || "")
+    .join("");
+  assert.equal(argsJoined, '{"to":"alice@client.de","note":"for user');
+
+  // 4. Content-hash block cache returns identical sanitized output on >=64-char repeated history blocks
+  const policy = resolveEffectivePrivacy({ mode: "standard" }, {});
+  const longPrompt =
+    "Please review the deployment config for alice@client.de inside the production cluster before Friday afternoon.";
+  const first = await sanitizeText(longPrompt, policy, vault);
+  const second = await sanitizeText(longPrompt, policy, vault);
+  assert.equal(first.text, second.text);
+  assert.ok(first.text.includes("user_1@anon.local"));
+
+  // 5. On-device Apple NaturalLanguage NER (when built on macOS)
+  const { closeNerWorker } = await import("../src/ner-bridge.mjs");
+  try {
+    if (process.platform === "darwin" && fs.existsSync("./macos/LocalLLMProxy.app/Contents/MacOS/PrivacyNER")) {
+      const strictPolicy = resolveEffectivePrivacy({ mode: "strict" }, {});
+      const nerVault = createPrivacyVault();
+      const nerRes = await sanitizeText(
+        "Send the agreement to Sarah Jenkins at Goldman Sachs, 200 West Street, New York, NY 10282.",
+        strictPolicy,
+        nerVault
+      );
+      assert.equal(nerRes.text.includes("Sarah Jenkins"), false);
+      assert.equal(nerRes.text.includes("200 West Street"), false);
+      assert.ok(nerRes.totalMasked >= 2);
+    }
+  } finally {
+    closeNerWorker();
+  }
+});
+
+test("provider catalog includes Kilo Gateway, OpenRouter, OpenCode & normalizes versioned/gateway base URLs", async () => {
+  const { CURATED_PROVIDER_MAP, lookupCatalogProvider } = await import("../src/provider-catalog.mjs");
+  const { joinUpstreamUrl } = await import("../src/models.mjs");
+
+  assert.equal(lookupCatalogProvider("kilo")?.baseUrl, "https://api.kilo.ai/api/gateway");
+  assert.equal(lookupCatalogProvider("kilocode")?.id, "kilo");
+  assert.equal(CURATED_PROVIDER_MAP.openrouter.baseUrl, "https://openrouter.ai/api/v1");
+  assert.equal(CURATED_PROVIDER_MAP.opencode.baseUrl, "https://opencode.ai/inference/openai/v1");
+  assert.ok(Object.keys(CURATED_PROVIDER_MAP).length >= 30);
+
+  // Versioned & gateway base URLs must not duplicate `/v1`
+  assert.equal(
+    joinUpstreamUrl("https://api.kilo.ai/api/gateway", "/v1/models").toString(),
+    "https://api.kilo.ai/api/gateway/models"
+  );
+  assert.equal(
+    joinUpstreamUrl("https://api.z.ai/api/paas/v4", "/v1/chat/completions").toString(),
+    "https://api.z.ai/api/paas/v4/chat/completions"
+  );
+  assert.equal(
+    joinUpstreamUrl("https://api.deepseek.com", "/v1/chat/completions").toString(),
+    "https://api.deepseek.com/v1/chat/completions"
+  );
+});
+
+test("ChatGPT Plus/Pro Codex OAuth translation & SAP AI Core service-key deployment routing", async () => {
+  const { callChatGptCodex, buildCodexResponsesBody } = await import("../src/auth-chatgpt.mjs");
+  const { callSapAiCore, fetchSapAiCoreModels, parseSapServiceKey } = await import("../src/auth-sap-aicore.mjs");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "llmp-oauth-sap-"));
+  const store = createStore({ dataDir: tmpDir });
+  const keychain = createMemoryKeychain();
+
+  try {
+    // 1. ChatGPT Codex request body conversion (always enforces `store: false`, `stream: true`)
+    const codexBody = buildCodexResponsesBody({
+      model: "gpt-5.3-codex",
+      reasoning_effort: "high",
+      messages: [
+        { role: "system", content: "Be brief" },
+        { role: "user", content: "Hello" },
+      ],
+    });
+    assert.equal(codexBody.store, false);
+    assert.equal(codexBody.stream, true);
+    assert.equal(codexBody.instructions, "Be brief");
+    assert.equal(codexBody.reasoning.effort, "high");
+
+    // 2. ChatGPT OAuth non-streaming Chat Completions translation via mock Codex SSE
+    keychain.setSecret(
+      "chatgpt",
+      JSON.stringify({
+        access_token: "eyJ.mock.token",
+        refresh_token: "rt_mock",
+        expires_at: Date.now() + 3600_000,
+        account_id: "acct_12345",
+      })
+    );
+    let sawAccountHeader = null;
+    const mockCodexFetch = async (_url, init) => {
+      sawAccountHeader = init.headers.get("ChatGPT-Account-Id");
+      return new Response(
+        'data: {"type":"response.output_text.delta","delta":"Hello "}\n\n' +
+          'data: {"type":"response.output_text.delta","delta":"world!"}\n\n' +
+          'data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}\n\n',
+        { status: 200, headers: { "content-type": "text/event-stream" } }
+      );
+    };
+    const cgRes = await callChatGptCodex({
+      bodyJson: { model: "gpt-5.3-codex", stream: false, messages: [{ role: "user", content: "Hi" }] },
+      upstreamPath: "/v1/chat/completions",
+      keychain,
+      store,
+      fetchImpl: mockCodexFetch,
+    });
+    assert.equal(sawAccountHeader, "acct_12345");
+    const cgJson = await cgRes.response.json();
+    assert.equal(cgJson.choices[0].message.content, "Hello world!");
+    assert.equal(cgJson.usage.total_tokens, 10);
+
+    // 3. SAP AI Core service key + OAuth2 client_credentials + deployment discovery + routing
+    const sapKeyJson = JSON.stringify({
+      serviceurls: { AI_API_URL: "https://api.ai.example.sap.test" },
+      url: "https://auth.example.sap.test",
+      clientid: "sb-test-client",
+      clientsecret: "test-secret-xyz",
+      identityzone: "demo-tenant",
+      resourceGroup: "prod-rg",
+    });
+    const parsedSap = parseSapServiceKey(sapKeyJson);
+    assert.equal(parsedSap.resourceGroup, "prod-rg");
+    keychain.setSecret("sap-ai-core", sapKeyJson);
+
+    const sapCalls = [];
+    const mockSapFetch = async (url, init) => {
+      const u = String(url);
+      sapCalls.push({ url: u, rg: init?.headers?.get?.("AI-Resource-Group") || init?.headers?.["AI-Resource-Group"] });
+      if (u.endsWith("/oauth/token")) {
+        return new Response(JSON.stringify({ access_token: "sap_tok_999", expires_in: 3600 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.includes("/v2/lm/deployments")) {
+        return new Response(
+          JSON.stringify({
+            resources: [
+              {
+                id: "dep_claude_1",
+                scenarioId: "foundation-models",
+                deploymentUrl: "https://api.ai.example.sap.test/v2/inference/deployments/dep_claude_1",
+                details: { resources: { backend_details: { model: { name: "anthropic--claude-4-sonnet", version: "1" } } } },
+              },
+              {
+                id: "dep_gpt_1",
+                scenarioId: "foundation-models",
+                deploymentUrl: "https://api.ai.example.sap.test/v2/inference/deployments/dep_gpt_1",
+                details: { resources: { backend_details: { model: { name: "gpt-4o", version: "latest" } } } },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (u.includes("/dep_claude_1/converse")) {
+        return new Response(
+          JSON.stringify({
+            output: { message: { content: [{ text: "Hello from SAP Bedrock Claude!" }] } },
+            usage: { inputTokens: 8, outputTokens: 6 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const sapModels = await fetchSapAiCoreModels({ keychain, fetchImpl: mockSapFetch, forceRefresh: true });
+    assert.equal(sapModels.ok, true);
+    assert.equal(sapModels.count, 2);
+
+    const sapChat = await callSapAiCore({
+      bodyJson: { model: "anthropic--claude-4-sonnet", messages: [{ role: "user", content: "Hi" }] },
+      upstreamPath: "/v1/chat/completions",
+      keychain,
+      fetchImpl: mockSapFetch,
+    });
+    const sapChatJson = await sapChat.response.json();
+    assert.equal(sapChatJson.choices[0].message.content, "Hello from SAP Bedrock Claude!");
+    assert.equal(sapChatJson.usage.total_tokens, 14);
+    assert.equal(sapCalls.find((c) => c.url.includes("/converse"))?.rg, "prod-rg");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("strict header allowlist drops x-opencode-*, session-id, traceparent & metadata, and Deep Inspect retains uncropped payloads in RAM only", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "llmp-allowlist-"));
+  let upstreamHeaders = null;
+  let upstreamBody = null;
+
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    upstreamHeaders = req.headers;
+    upstreamBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "chatcmpl-clean",
+        choices: [{ index: 0, message: { role: "assistant", content: "ok" } }],
+        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+      })
+    );
+  });
+
+  const upstreamUrl = await listen(upstream);
+  const store = createStore({ dataDir: tmpDir });
+  const keychain = createMemoryKeychain();
+  keychain.setSecret("gemini", "AIza-test-clean-allowlist");
+  store.updateProviderMeta("gemini", { baseUrl: upstreamUrl, keyHint: "AIza…list" });
+
+  const { token } = store.mintVirtualKey({ name: "opencode", allowedProviders: ["gemini"] });
+  const proxy = createProxyServer({ store, keychain });
+  const proxyUrl = await listen(proxy);
+
+  try {
+    // Enable Deep Inspect for 5 minutes
+    const diRes = await fetch(`${proxyUrl}/_llmp/debug-inspect`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-llmp-admin": store.getAdminToken() },
+      body: JSON.stringify({ minutes: 5 }),
+    });
+    assert.equal(diRes.status, 200);
+
+    const largeText = "A".repeat(12_000);
+    const r = await fetch(`${proxyUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "x-opencode-project": "secret-client-repo",
+        "x-opencode-session": "ses_99887766",
+        "x-opencode-client": "desktop",
+        "client-id": "cid_1234",
+        "session-id": "sid_5678",
+        traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "user-agent": "opencode/1.4.2 darwin-arm64",
+      },
+      body: JSON.stringify({
+        model: "gemini-2.5-flash",
+        user: "markus-macbook",
+        metadata: { user_id: "u_1", session_id: "ses_99887766" },
+        prompt_cache_key: "opencode-project-secret-session-99",
+        messages: [{ role: "user", content: largeText }],
+      }),
+    });
+    assert.equal(r.status, 200);
+
+    // 1. Every harness fingerprint header AND Undici default header (`user-agent: node`, `sec-fetch-mode`, `accept-language`) was stripped on the wire!
+    for (const h of [
+      "x-opencode-project",
+      "x-opencode-session",
+      "x-opencode-client",
+      "client-id",
+      "session-id",
+      "traceparent",
+      "user-agent",
+      "sec-fetch-mode",
+      "accept-language",
+    ]) {
+      assert.equal(upstreamHeaders[h], undefined, `expected ${h} to be absent on upstream socket`);
+    }
+
+    // 2. Body `user` and `metadata` were removed, and `prompt_cache_key` was HMAC-anonymized!
+    assert.equal(upstreamBody.user, undefined);
+    assert.equal(upstreamBody.metadata, undefined);
+    assert.ok(upstreamBody.prompt_cache_key.startsWith("cache_"));
+    assert.equal(upstreamBody.prompt_cache_key.includes("secret"), false);
+
+    // 3. Deep Inspect retained the FULL uncropped >12,000-char payload in RAM, while disk log has zero payload/headers!
+    const actRes = await fetch(`${proxyUrl}/_llmp/activity?limit=5`, {
+      headers: { "x-llmp-admin": store.getAdminToken() },
+    });
+    const actJson = await actRes.json();
+    const last = actJson.items[actJson.items.length - 1];
+    assert.ok(last.httpTrace.outboundPayload.length > 12_000);
+    assert.ok(last.httpTrace.strippedHeaders.includes("x-opencode-project"));
+    assert.ok(last.httpTrace.strippedHeaders.includes("traceparent"));
+
+    const diskLog = fs.readFileSync(path.join(tmpDir, "activity.jsonl"), "utf8");
+    assert.equal(diskLog.includes("httpTrace"), false);
+    assert.equal(diskLog.includes(largeText), false);
+  } finally {
+    await close(proxy);
+    await close(upstream);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("sanitizes tool schema descriptions, strips Base64 PNG/JPEG EXIF metadata losslessly, and decompresses gzipped upstream responses", async () => {
+  const zlib = await import("node:zlib");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "llmp-tools-exif-"));
+  let upstreamBody = null;
+
+  // Build a minimal valid PNG with an `eXIf` + `tEXt` chunk and an `IDAT` + `IEND` chunk
+  function makePngChunk(type, dataBuf) {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(dataBuf.length, 0);
+    const typeBuf = Buffer.from(type, "ascii");
+    const crc = Buffer.alloc(4); // CRC bytes preserved untouched on kept chunks
+    return Buffer.concat([len, typeBuf, dataBuf, crc]);
+  }
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = makePngChunk("IHDR", Buffer.alloc(13, 1));
+  const exifChunk = makePngChunk("eXIf", Buffer.from("Exif\0\0GPS-MacBook-Pro-Serial", "ascii"));
+  const textChunk = makePngChunk("tEXt", Buffer.from("Author\0SecretUsername", "ascii"));
+  const idat = makePngChunk("IDAT", Buffer.from([0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01]));
+  const iend = makePngChunk("IEND", Buffer.alloc(0));
+  const pngWithMeta = Buffer.concat([pngSig, ihdr, exifChunk, textChunk, idat, iend]);
+
+  // Build a minimal valid JPEG with APP0 (JFIF), APP1 (EXIF), SOS, pixel data, and EOI
+  function makeJpegSeg(markerByte, payloadBuf) {
+    const hdr = Buffer.alloc(4);
+    hdr[0] = 0xff;
+    hdr[1] = markerByte;
+    hdr.writeUInt16BE(payloadBuf.length + 2, 2);
+    return Buffer.concat([hdr, payloadBuf]);
+  }
+  const soi = Buffer.from([0xff, 0xd8]);
+  const app0 = makeJpegSeg(0xe0, Buffer.from("JFIF\0\x01\x01", "ascii"));
+  const app1Exif = makeJpegSeg(0xe1, Buffer.from("Exif\0\0iPhone-GPS-48.137-11.575", "ascii"));
+  const comSeg = makeJpegSeg(0xfe, Buffer.from("Created on secret host", "ascii"));
+  const sosAndPixels = Buffer.from([0xff, 0xda, 0x00, 0x04, 0x01, 0x02, 0xaa, 0xbb, 0xff, 0xd9]);
+  const jpegWithExif = Buffer.concat([soi, app0, app1Exif, comSeg, sosAndPixels]);
+
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    upstreamBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const gz = zlib.gzipSync(
+      Buffer.from(
+        JSON.stringify({
+          id: "chatcmpl-exif",
+          choices: [{ index: 0, message: { role: "assistant", content: "clean" } }],
+          usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+        })
+      )
+    );
+    res.writeHead(200, { "content-type": "application/json", "content-encoding": "gzip" });
+    res.end(gz);
+  });
+
+  const upstreamUrl = await listen(upstream);
+  const store = createStore({ dataDir: tmpDir });
+  store.updatePrivacy({
+    mode: "standard",
+    maskLocalPaths: true,
+    aliases: { SecretClientCorp: "ProjectTitan" },
+  });
+  const keychain = createMemoryKeychain();
+  keychain.setSecret("openai", "sk-test-upstream-key");
+  store.updateProviderMeta("openai", { baseUrl: upstreamUrl, keyHint: "sk-t…key" });
+
+  const { token } = store.mintVirtualKey({ name: "agent", allowedProviders: ["openai"] });
+  const proxy = createProxyServer({ store, keychain });
+  const proxyUrl = await listen(proxy);
+
+  try {
+    const realHome = os.homedir();
+    const r = await fetch(`${proxyUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "gpt-4.1-mini",
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "read_workspace_file",
+              description: `Reads files inside ${realHome}/projects/SecretClientCorp`,
+              parameters: {
+                type: "object",
+                properties: {
+                  filePath: {
+                    type: "string",
+                    description: `Relative to ${realHome}/projects/SecretClientCorp/src`,
+                  },
+                },
+                required: ["filePath"],
+              },
+            },
+          },
+        ],
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Check both screenshots" },
+              {
+                type: "image_url",
+                image_url: { url: `data:image/png;base64,${pngWithMeta.toString("base64")}` },
+              },
+              {
+                type: "image",
+                source: {
+                  type: "base64",
+                  media_type: "image/jpeg",
+                  data: jpegWithExif.toString("base64"),
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    assert.equal(r.status, 200);
+    const resJson = await r.json();
+    assert.equal(resJson.choices[0].message.content, "clean");
+
+    // 1. Tool descriptions & nested JSON Schema parameter descriptions were scrubbed, while tool name & property keys stayed intact
+    const sentFn = upstreamBody.tools[0].function;
+    assert.equal(sentFn.name, "read_workspace_file");
+    assert.ok("filePath" in sentFn.parameters.properties);
+    assert.equal(sentFn.description.includes(realHome), false);
+    assert.equal(sentFn.description.includes("SecretClientCorp"), false);
+    assert.ok(sentFn.description.includes("ProjectTitan"));
+    assert.equal(sentFn.parameters.properties.filePath.description.includes(realHome), false);
+    assert.ok(sentFn.parameters.properties.filePath.description.includes("ProjectTitan"));
+
+    // 2. PNG `eXIf` & `tEXt` chunks were stripped while `IHDR`, `IDAT`, `IEND` remained intact
+    const sentPngUrl = upstreamBody.messages[0].content[1].image_url.url;
+    const sentPngBuf = Buffer.from(sentPngUrl.split(",")[1], "base64");
+    assert.equal(sentPngBuf.includes("GPS-MacBook-Pro-Serial"), false);
+    assert.equal(sentPngBuf.includes("SecretUsername"), false);
+    assert.ok(sentPngBuf.includes("IHDR"));
+    assert.ok(sentPngBuf.includes("IDAT"));
+    assert.ok(sentPngBuf.includes("IEND"));
+
+    // 3. JPEG `APP1` EXIF & `COM` comment markers were stripped while `JFIF` & entropy pixels remained intact
+    const sentJpegBuf = Buffer.from(upstreamBody.messages[0].content[2].source.data, "base64");
+    assert.equal(sentJpegBuf.includes("iPhone-GPS"), false);
+    assert.equal(sentJpegBuf.includes("Created on secret host"), false);
+    assert.ok(sentJpegBuf.includes("JFIF"));
+    assert.equal(sentJpegBuf[sentJpegBuf.length - 2], 0xff);
+    assert.equal(sentJpegBuf[sentJpegBuf.length - 1], 0xd9);
+  } finally {
+    await close(proxy);
+    await close(upstream);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.0] - 2026-12-29
+
+### Added
+- **Local Privacy & Secret Shield (`src/privacy/`)** — Sub-millisecond on-device detection (`~0.10ms` Standard, `~1.5ms` warm Strict with Apple `NaturalLanguage` `PrivacyNER`) blocking leaked API/PEM/DB secrets (`400`) and masking emails, Luhn credit cards, Mod-97 IBANs, `/Users/<you>/...` paths, names, and custom aliases across prompts *and* `tools` JSON Schema descriptions, with reversible holdback SSE streaming rehydration.
+- **Zero-trust outbound wire & EXIF scrubbing** — Raw `node:https` / `node:http` socket transport (`createDirectFetch`) with strict HTTP header allowlisting (eliminating `x-stainless-*`, `x-opencode-*`, `client-id`, `session-id`, `traceparent`, `user-agent`, `x-title`, `referer`, and Undici runtime headers), JSON body `user`/`metadata` removal, HMAC-salted `prompt_cache_key` anonymization, zero-retention flags (`store: false` / `data_collection: "deny"`), and lossless Base64 PNG & JPEG EXIF/XMP/comment stripping.
+- **Sign in with ChatGPT (Plus / Pro OAuth)** — Official PKCE browser OAuth flow and `~/.codex/auth.json` import stored in macOS Keychain with automatic `/v1/chat/completions` ↔ Responses API translation.
+- **300+ providers via `models.dev` & native SVG logos** — Searchable provider catalog (including Kilo Gateway, OpenRouter, OpenCode, Groq, DeepSeek, Ollama, and enterprise/custom endpoints) with cached monochrome template logos adapting to Light & Dark Mode.
+- **Timed RAM-only Deep Inspect & log controls** — Auto-expiring (5 / 15 / 30 min) RAM-only inspection of masked items, incoming vs. outbound HTTP headers, and full uncropped JSON payloads (never written to disk), per-entry disk log deletion, browsable log filters, and floating macOS Shield HUD notifications.
+- **Two-way `~/.local-llm-proxy/config.yaml` sync** — Declarative privacy policies, custom aliases, and per-provider overrides.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added

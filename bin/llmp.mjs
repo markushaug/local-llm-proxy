@@ -5,6 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  CHATGPT_CODEX_BASE_URL,
+  startChatGptOAuthLogin,
+  tryReadCodexCliAuth,
+} from "../src/auth-chatgpt.mjs";
+import { parseSapServiceKey, sapKeyHint } from "../src/auth-sap-aicore.mjs";
+import {
   createMacKeychain,
   KNOWN_PROVIDER_PRESETS,
   maskSecret,
@@ -13,6 +19,13 @@ import {
 import { createActivityLogger } from "../src/logger.mjs";
 import { fetchProviderModels, joinUpstreamUrl } from "../src/models.mjs";
 import { formatUsd } from "../src/pricing.mjs";
+import { getFullProviderCatalog } from "../src/provider-catalog.mjs";
+import {
+  createPrivacyVault,
+  resolveEffectivePrivacy,
+  sanitizeText,
+  scanSensitiveSpans,
+} from "../src/privacy.mjs";
 import {
   createStore,
   DEFAULT_PROVIDERS,
@@ -44,7 +57,13 @@ function resolveMacAppPath() {
 }
 
 const MACOS_APP_PATH = resolveMacAppPath();
-const VERSION = "0.1.0";
+const VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8")).version || "0.2.0";
+  } catch {
+    return "0.2.0";
+  }
+})();
 
 const isTTY = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
 const c = {
@@ -215,17 +234,18 @@ function shortProviderLabel(id, store = null) {
   if (id === "anthropic") return "Claude";
   if (id === "gemini") return "Gemini";
   if (id === "openai") return "OpenAI";
-  const meta = store?.getProvider(id);
+  const meta = typeof store?.getProvider === "function" ? store.getProvider(id) : null;
   if (meta?.label) return meta.label;
   if (KNOWN_PROVIDER_PRESETS[id]?.label) return KNOWN_PROVIDER_PRESETS[id].label;
   return id;
 }
 
-function printStatus(daemon, providers, keys) {
+function printStatus(daemon, providers, keys, privacy = null, privacyStats = null) {
   const totalReq = keys.reduce((acc, k) => acc + (k.usage?.requests || 0), 0);
   const totalTok = keys.reduce((acc, k) => acc + (k.usage?.totalTokens || 0), 0);
   const totalCost = keys.reduce((acc, k) => acc + (Number(k.usage?.costUsd) || 0), 0);
   const activeCount = keys.filter((k) => !k.revoked).length;
+  const protectedCount = (privacyStats?.maskedTotal || 0) + (privacyStats?.blockedTotal || 0);
 
   console.log("");
   if (daemon.running) {
@@ -238,8 +258,13 @@ function printStatus(daemon, providers, keys) {
     );
   }
 
+  const shieldStr =
+    privacy && privacy.mode !== "off"
+      ? `   ${c.green("●")} ${c.bold(`Shield (${privacy.mode})`)} ${c.dim(`${fmtNum(protectedCount)} protected`)}`
+      : `   ${c.dim("○ Shield off")}`;
+
   console.log(
-    `    ${c.bold(fmtNum(totalReq))} ${c.dim("requests")}   ${c.bold(fmtCompact(totalTok))} ${c.dim("tokens")}   ${c.bold(formatUsd(totalCost))}   ${c.bold(String(activeCount))} ${c.dim(activeCount === 1 ? "active key" : "active keys")}`
+    `    ${c.bold(fmtNum(totalReq))} ${c.dim("requests")}   ${c.bold(fmtCompact(totalTok))} ${c.dim("tokens")}   ${c.bold(formatUsd(totalCost))}   ${c.bold(String(activeCount))} ${c.dim(activeCount === 1 ? "key" : "keys")}${shieldStr}`
   );
   console.log("");
 
@@ -550,6 +575,16 @@ async function testProviderUpstream(providerId, store, keychain) {
     meta.protocol ||
     (providerId === "gemini" ? "gemini" : providerId === "anthropic" ? "anthropic" : "openai");
 
+  if (protocol === "chatgpt" || protocol === "sap-ai-core") {
+    const res = await fetchProviderModels(providerId, { store, keychain });
+    if (!res.ok) {
+      console.log(`  ${c.red("✗")} ${c.bold(label.padEnd(14))} ${c.red(res.error || "Failed")} ${c.dim(`(${res.durationMs}ms)`)}`);
+    } else {
+      console.log(`  ${c.green("✓")} ${c.bold(label.padEnd(14))} ${c.green("OK")} · ${res.count} models reachable ${c.dim(`(${res.durationMs}ms)`)}`);
+    }
+    return;
+  }
+
   let url;
   const headers = { accept: "application/json" };
   if (protocol === "gemini") {
@@ -661,13 +696,22 @@ ${c.bold("Daemon & macOS App")}
   llmp panel                        Open native macOS Config Panel window
   llmp app                          Launch macOS Menu Bar + companion app
 
-${c.bold("Providers (macOS Keychain — Built-in & Custom)")}
+${c.bold("Providers (macOS Keychain — Built-in, OAuth & 300+ Catalog)")}
   llmp provider list
-  llmp provider add <id> [key] [--base-url <url>] [--name <label>] [--paste] [--no-key]
+  llmp provider catalog [search]
+  llmp provider login chatgpt       Sign in with ChatGPT Plus/Pro OAuth (Keychain)
+  llmp provider add <id> [key] [--base-url <url>] [--file <json>] [--name <label>] [--paste] [--no-key]
   llmp provider models [id] [--filter <text>]
   llmp provider test [id]
   llmp provider remove <id>
   llmp models [id] [--filter <text>]
+
+${c.bold("Privacy Shield & YAML Config")}
+  llmp privacy                      Show PII/secret shield rules & counters
+  llmp privacy <off|standard|strict> Switch privacy shield preset
+  llmp privacy test "<text>"        Benchmark PII/secret detection locally
+  llmp privacy alias <real> <safe>  Add reversible custom replacement term
+  llmp yaml [edit]                  Show or open ~/.local-llm-proxy/config.yaml
 
 ${c.bold("Outbound IP Proxy (HTTP / HTTPS / SOCKS5)")}
   llmp proxy                        Show outbound IP proxy status
@@ -693,6 +737,10 @@ async function main() {
   writeRuntimeInfo(store.dataDir);
 
   const { positionals, flags } = parseFlags(process.argv.slice(2));
+  if (flags.version || positionals[0] === "version") {
+    console.log(`llmp v${VERSION}`);
+    return;
+  }
   if (flags.help || positionals[0] === "help") {
     printHelp();
     return;
@@ -703,7 +751,118 @@ async function main() {
 
   if (cmd === "status" || cmd === "stats") {
     const daemon = await getDaemonStatus(store, port);
-    printStatus(daemon, store.getProviders(keychain), store.listVirtualKeys());
+    printStatus(
+      daemon,
+      store.getProviders(keychain),
+      store.listVirtualKeys(),
+      store.getPrivacy(),
+      store.getPrivacyStats()
+    );
+    return;
+  }
+
+  if (cmd === "yaml") {
+    if (positionals[1] === "edit" || positionals[1] === "open") {
+      execFileSync("/usr/bin/open", ["-t", store.configYamlPath]);
+      console.log(`${c.green("✓")} Opened ${store.configYamlPath}`);
+      return;
+    }
+    if (positionals[1] === "path") {
+      console.log(store.configYamlPath);
+      return;
+    }
+    console.log(c.dim(`# ${store.configYamlPath}`));
+    console.log(fs.readFileSync(store.configYamlPath, "utf8"));
+    return;
+  }
+
+  if (cmd === "privacy" || cmd === "shield") {
+    const sub = (positionals[1] || "status").toLowerCase();
+
+    if (sub === "off" || sub === "standard" || sub === "strict") {
+      const updated = store.updatePrivacy({ preset: sub });
+      console.log(
+        `${c.green("✓")} Privacy Shield set to ${c.bold(updated.mode)} ${c.dim(`(synced to ${store.configYamlPath})`)}`
+      );
+      return;
+    }
+
+    if (sub === "alias") {
+      const a1 = positionals[2];
+      const a2 = positionals[3];
+      const cur = store.getPrivacy();
+      if (a1 === "remove" || a1 === "rm" || a1 === "delete") {
+        if (!a2) throw new Error("Usage: llmp privacy alias remove <realTerm>");
+        const next = { ...cur.aliases };
+        delete next[a2];
+        store.updatePrivacy({ aliases: next });
+        console.log(`${c.green("✓")} Removed alias '${a2}'.`);
+        return;
+      }
+      if (!a1 || !a2) {
+        throw new Error('Usage: llmp privacy alias "<realTerm>" "<safeReplacement>"');
+      }
+      store.updatePrivacy({ aliases: { ...cur.aliases, [a1]: a2 } });
+      console.log(`${c.green("✓")} Added reversible alias: ${c.bold(a1)} → ${c.cyan(a2)}`);
+      return;
+    }
+
+    if (sub === "test" || sub === "preview") {
+      const sample = positionals.slice(2).join(" ").trim();
+      if (!sample) {
+        throw new Error('Usage: llmp privacy test "<sample prompt>"');
+      }
+      const t0 = performance.now();
+      const eff = resolveEffectivePrivacy(store.getPrivacy(), {});
+      const previewPolicy = {
+        ...eff,
+        detectors: {
+          ...eff.detectors,
+          secrets: eff.detectors.secrets === "block" ? "redact" : eff.detectors.secrets,
+        },
+      };
+      const [spans, masked] = await Promise.all([
+        scanSensitiveSpans(sample, eff),
+        sanitizeText(sample, previewPolicy, createPrivacyVault()),
+      ]);
+      const ms = (performance.now() - t0).toFixed(2);
+      const blocked = spans.find((s) => s.action === "block");
+      console.log("");
+      console.log(
+        `  ${c.bold("Detected:")} ${spans.length} item(s) in ${c.cyan(`${ms}ms`)}${blocked ? `  ${c.yellow(`[would BLOCK: ${blocked.category}]`)}` : ""}`
+      );
+      console.log(`  ${c.bold("Outbound:")} ${masked.text}`);
+      console.log("");
+      const { closeNerWorker } = await import("../src/ner-bridge.mjs");
+      closeNerWorker();
+      return;
+    }
+
+    const priv = store.getPrivacy();
+    const stats = store.getPrivacyStats();
+    console.log("");
+    console.log(
+      `  ${priv.mode !== "off" ? c.green("●") : c.dim("○")} ${c.bold("Privacy Shield")}  mode: ${c.cyan(priv.mode)}  ${c.dim(`(${fmtNum(stats.maskedTotal)} masked · ${fmtNum(stats.blockedTotal)} blocked)`)}`
+    );
+    console.log(
+      `    Rehydrate responses: ${priv.rehydrate ? c.green("on") : c.dim("off")}   Mask /Users paths: ${priv.maskLocalPaths ? c.green("on") : c.dim("off")}   Apple NER: ${priv.ner ? c.green("on") : c.dim("off")}`
+    );
+    console.log(
+      `    Scrub SDK headers:   ${priv.stripClientHeaders ? c.green("on") : c.dim("off")}   Zero-retention:    ${priv.forceZeroRetention ? c.green("on") : c.dim("off")}`
+    );
+    const detLine = Object.entries(priv.detectors)
+      .map(([k, v]) => `${k}=${v === "block" ? c.yellow(v) : v === "redact" ? c.green(v) : c.dim(v)}`)
+      .join("  ");
+    console.log(`    Detectors:           ${detLine}`);
+    const aliasCount = Object.keys(priv.aliases || {}).length;
+    if (aliasCount > 0) {
+      const pairs = Object.entries(priv.aliases)
+        .map(([k, v]) => `${k}→${v}`)
+        .join(", ");
+      console.log(`    Aliases (${aliasCount}):         ${c.cyan(pairs)}`);
+    }
+    console.log(`    Declarative YAML:    ${c.dim(store.configYamlPath)}`);
+    console.log("");
     return;
   }
 
@@ -950,17 +1109,121 @@ async function main() {
       return;
     }
 
+    if (sub === "catalog" || sub === "search") {
+      const q = (positionals[2] || "").trim().toLowerCase();
+      const catalog = await getFullProviderCatalog({
+        dataDir: store.dataDir,
+        forceRefresh: Boolean(flags.refresh),
+      });
+      const matches = q
+        ? catalog.filter(
+            (p) =>
+              p.id.includes(q) ||
+              p.label.toLowerCase().includes(q) ||
+              (p.description || "").toLowerCase().includes(q)
+          )
+        : catalog.slice(0, 40);
+      console.log("");
+      console.log(
+        `  ${c.bold("Provider Catalog")} ${c.dim(`(${matches.length} shown of ${catalog.length} · curated + models.dev)`)}`
+      );
+      for (const p of matches) {
+        console.log(
+          `    ${c.bold(padRight(p.id, 18))} ${padRight(p.label, 22)} ${c.dim(p.baseUrl)}`
+        );
+      }
+      console.log("");
+      console.log(c.dim("  Add any provider: llmp provider add <id> --paste"));
+      console.log("");
+      return;
+    }
+
+    if (sub === "login") {
+      const providerId = normalizeProviderId(positionals[2] || "chatgpt");
+      if (providerId !== "chatgpt") {
+        throw new Error("OAuth login currently supports: chatgpt (ChatGPT Plus / Pro)");
+      }
+      if (flags["import-codex"]) {
+        const found = tryReadCodexCliAuth();
+        if (!found) throw new Error("No ~/.codex/auth.json session found.");
+        keychain.setSecret("chatgpt", JSON.stringify(found));
+        const hint = found.email || "ChatGPT OAuth";
+        store.upsertProvider("chatgpt", {
+          label: "ChatGPT",
+          baseUrl: CHATGPT_CODEX_BASE_URL,
+          protocol: "chatgpt",
+          keyHint: hint,
+        });
+        console.log(`${c.green("✓")} Imported ChatGPT session (${hint}) into macOS Keychain.`);
+        return;
+      }
+
+      console.log(`${c.bold("Opening ChatGPT sign-in in your browser…")}`);
+      const { authorizeUrl, waitForCompletion } = await startChatGptOAuthLogin({ keychain, store });
+      try {
+        execFileSync("/usr/bin/open", [authorizeUrl]);
+      } catch {
+        console.log(`Open this URL in your browser:\n  ${c.cyan(authorizeUrl)}`);
+      }
+      console.log(c.dim("Waiting for OAuth callback on http://localhost:1455/auth/callback…"));
+      const creds = await waitForCompletion;
+      const hint = creds.email || (creds.plan ? `ChatGPT ${creds.plan}` : "ChatGPT OAuth");
+      console.log(`${c.green("✓")} Signed in to ${c.bold("ChatGPT")} (${c.cyan(hint)}) — tokens saved to macOS Keychain.`);
+      return;
+    }
+
     if (sub === "add" || sub === "set") {
       const rawProv = positionals[2];
       const providerId = normalizeProviderId(rawProv);
       if (!providerId) {
         throw new Error(
-          "Specify a provider ID (e.g. gemini, claude, openai, openrouter, groq, ollama, or any custom slug)"
+          "Specify a provider ID (e.g. gemini, claude, openai, chatgpt, sap-ai-core, kilo, openrouter, groq, ollama, or run `llmp provider catalog`)"
         );
       }
 
+      if (providerId === "chatgpt") {
+        throw new Error("Use OAuth sign-in for ChatGPT: llmp provider login chatgpt");
+      }
+
+      if (providerId === "sap-ai-core") {
+        let rawJson = "";
+        if (typeof flags.file === "string" && flags.file.trim()) {
+          const resolvedPath = flags.file.replace(/^~(?=\/)/, os.homedir());
+          rawJson = fs.readFileSync(resolvedPath, "utf8");
+        } else if (flags.paste || flags["from-clipboard"]) {
+          rawJson = execFileSync("/usr/bin/pbpaste", [], { encoding: "utf8" });
+        } else if (positionals[3]) {
+          const maybeFile = positionals[3].replace(/^~(?=\/)/, os.homedir());
+          rawJson = fs.existsSync(maybeFile) ? fs.readFileSync(maybeFile, "utf8") : positionals[3];
+        } else {
+          throw new Error(
+            "Pass your SAP AI Core service key JSON via --file <path/to/aicore-service-key.json> or --paste"
+          );
+        }
+        const parsed = parseSapServiceKey(rawJson);
+        const obj = JSON.parse(rawJson);
+        if (typeof flags["resource-group"] === "string" && flags["resource-group"].trim()) {
+          obj.resourceGroup = flags["resource-group"].trim();
+        }
+        const finalParsed = parseSapServiceKey(JSON.stringify(obj));
+        keychain.setSecret("sap-ai-core", JSON.stringify(obj));
+        const hint = sapKeyHint(finalParsed);
+        store.upsertProvider("sap-ai-core", {
+          label: "SAP AI Core",
+          baseUrl: finalParsed.aiApiUrl,
+          protocol: "sap-ai-core",
+          keyHint: hint,
+        });
+        console.log(`${c.green("✓")} Saved ${c.bold("SAP AI Core")} service key (${c.cyan(hint)}) to macOS Keychain.`);
+        return;
+      }
+
       const existing = store.getProvider(providerId);
-      const preset = KNOWN_PROVIDER_PRESETS[providerId];
+      let preset = KNOWN_PROVIDER_PRESETS[providerId];
+      if (!preset && !existing && !flags["base-url"]) {
+        const fullCatalog = await getFullProviderCatalog({ dataDir: store.dataDir });
+        preset = fullCatalog.find((p) => p.id === providerId) || null;
+      }
       const isBuiltIn = store.isBuiltInProvider(providerId);
 
       let baseUrl = typeof flags["base-url"] === "string" ? flags["base-url"].trim() : undefined;

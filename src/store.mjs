@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeProviderId } from "./keychain.mjs";
+import { defaultPrivacyConfig, normalizePrivacyConfig, PRIVACY_PRESETS } from "./privacy.mjs";
+import { parseYaml, stringifyYaml } from "./yaml-config.mjs";
 
 export const DEFAULT_PROVIDERS = {
   gemini: {
@@ -71,8 +73,8 @@ function validateBaseUrl(rawUrl) {
 function sanitizeProtocol(proto) {
   if (!proto) return "openai";
   const p = String(proto).trim().toLowerCase();
-  if (p === "openai" || p === "anthropic") return p;
-  throw new Error("Custom provider protocol must be 'openai' or 'anthropic'");
+  if (p === "openai" || p === "anthropic" || p === "chatgpt" || p === "sap-ai-core") return p;
+  throw new Error("Provider protocol must be 'openai', 'anthropic', 'chatgpt', or 'sap-ai-core'");
 }
 
 function titleFromSlug(slug) {
@@ -113,6 +115,14 @@ function defaultOutboundProxy() {
   };
 }
 
+function defaultPrivacyStats() {
+  return {
+    maskedTotal: 0,
+    blockedTotal: 0,
+    byCategory: {},
+  };
+}
+
 function defaultState() {
   const providers = {};
   for (const [id, def] of Object.entries(DEFAULT_PROVIDERS)) {
@@ -131,6 +141,8 @@ function defaultState() {
     version: 1,
     providers,
     outboundProxy: defaultOutboundProxy(),
+    privacy: defaultPrivacyConfig(),
+    privacyStats: defaultPrivacyStats(),
     virtualKeys: [],
   };
 }
@@ -153,15 +165,17 @@ export function writeRuntimeInfo(dir) {
 export function createStore({ dataDir } = {}) {
   const dir = resolveDataDir(dataDir);
   const filePath = path.join(dir, "state.json");
+  const configYamlPath = path.join(dir, "config.yaml");
   const adminTokenPath = path.join(dir, "admin.token");
   const pidFilePath = path.join(dir, "proxy.pid");
   const logFilePath = path.join(dir, "proxy.log");
 
   let lastMtimeMs = 0;
+  let lastYamlMtimeMs = 0;
 
-  function statMtimeMs() {
+  function statMtimeMs(p = filePath) {
     try {
-      return fs.statSync(filePath).mtimeMs;
+      return fs.statSync(p).mtimeMs;
     } catch {
       return 0;
     }
@@ -191,11 +205,12 @@ export function createStore({ dataDir } = {}) {
             },
           };
         } else if (typeof rec.baseUrl === "string" && rec.baseUrl.trim()) {
+          const validProtocols = new Set(["openai", "anthropic", "chatgpt", "sap-ai-core"]);
           mergedProviders[id] = {
             id,
             label: String(rec.label || titleFromSlug(id)).trim() || titleFromSlug(id),
             baseUrl: rec.baseUrl.trim().replace(/\/+$/, ""),
-            protocol: rec.protocol === "anthropic" ? "anthropic" : "openai",
+            protocol: validProtocols.has(rec.protocol) ? rec.protocol : "openai",
             builtIn: false,
             keyHint: rec.keyHint || null,
             updatedAt: rec.updatedAt || null,
@@ -224,40 +239,160 @@ export function createStore({ dataDir } = {}) {
         ...defaultOutboundProxy(),
         ...(raw.outboundProxy || {}),
       },
+      privacy: normalizePrivacyConfig(raw.privacy),
+      privacyStats: {
+        ...defaultPrivacyStats(),
+        ...(raw.privacyStats || {}),
+        byCategory: { ...(raw.privacyStats?.byCategory || {}) },
+      },
       virtualKeys,
     };
   }
 
+  function buildDeclarativeYamlObject(s) {
+    const customProviders = {};
+    for (const [id, p] of Object.entries(s.providers)) {
+      if (!p.builtIn) {
+        customProviders[id] = {
+          label: p.label,
+          baseUrl: p.baseUrl,
+          protocol: p.protocol || "openai",
+        };
+      }
+    }
+    return {
+      version: 1,
+      outboundProxy: {
+        enabled: Boolean(s.outboundProxy?.enabled),
+      },
+      privacy: normalizePrivacyConfig(s.privacy),
+      ...(Object.keys(customProviders).length > 0 ? { customProviders } : {}),
+    };
+  }
+
+  function applyDeclarativeYamlToState(targetState, yamlObj) {
+    if (!yamlObj || typeof yamlObj !== "object") return false;
+    let changed = false;
+
+    if (yamlObj.outboundProxy && typeof yamlObj.outboundProxy.enabled === "boolean") {
+      if (targetState.outboundProxy.enabled !== yamlObj.outboundProxy.enabled) {
+        targetState.outboundProxy.enabled = yamlObj.outboundProxy.enabled;
+        changed = true;
+      }
+    }
+
+    if (yamlObj.privacy && typeof yamlObj.privacy === "object") {
+      targetState.privacy = normalizePrivacyConfig(yamlObj.privacy);
+      changed = true;
+    }
+
+    if (yamlObj.customProviders && typeof yamlObj.customProviders === "object") {
+      for (const [rawId, rec] of Object.entries(yamlObj.customProviders)) {
+        const id = normalizeProviderId(rawId);
+        if (!id || BUILTIN_PROVIDER_IDS.includes(id) || !rec?.baseUrl) continue;
+        const prev = targetState.providers[id];
+        const validProtocols = new Set(["openai", "anthropic", "chatgpt", "sap-ai-core"]);
+        targetState.providers[id] = {
+          id,
+          label: String(rec.label || prev?.label || titleFromSlug(id)).trim(),
+          baseUrl: String(rec.baseUrl).trim().replace(/\/+$/, ""),
+          protocol: validProtocols.has(rec.protocol) ? rec.protocol : "openai",
+          builtIn: false,
+          keyHint: prev?.keyHint || null,
+          updatedAt: prev?.updatedAt || new Date().toISOString(),
+          usage: prev?.usage || emptyProviderUsage(),
+        };
+        changed = true;
+      }
+    }
+
+    return changed;
+  }
+
+  function writeConfigYaml(s = state) {
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const header = [
+        "# Local LLM Proxy — Declarative Config (two-way synced with GUI & CLI)",
+        "# Secrets & API keys stay strictly in macOS Keychain (service: local-llm-proxy).",
+      ].join("\n");
+      const yamlText = stringifyYaml(buildDeclarativeYamlObject(s), header);
+      const tmp = `${configYamlPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, yamlText, { mode: 0o600 });
+      fs.renameSync(tmp, configYamlPath);
+      lastYamlMtimeMs = statMtimeMs(configYamlPath);
+    } catch {}
+  }
+
   function load() {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    if (!fs.existsSync(filePath)) {
+    let loaded = defaultState();
+    if (fs.existsSync(filePath)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+        lastMtimeMs = statMtimeMs(filePath);
+        loaded = parseRawState(raw);
+      } catch {
+        loaded = defaultState();
+      }
+    } else {
       lastMtimeMs = 0;
-      return defaultState();
     }
-    try {
-      const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      lastMtimeMs = statMtimeMs();
-      return parseRawState(raw);
-    } catch {
-      return defaultState();
+
+    if (fs.existsSync(configYamlPath)) {
+      const yamlMtime = statMtimeMs(configYamlPath);
+      lastYamlMtimeMs = yamlMtime;
+      if (yamlMtime > lastMtimeMs + 5) {
+        // Offline edit to config.yaml -> apply & persist back into state.json
+        try {
+          const parsedYaml = parseYaml(fs.readFileSync(configYamlPath, "utf8"));
+          if (applyDeclarativeYamlToState(loaded, parsedYaml)) {
+            const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+            fs.writeFileSync(tmp, JSON.stringify(loaded, null, 2), { mode: 0o600 });
+            fs.renameSync(tmp, filePath);
+            lastMtimeMs = statMtimeMs(filePath);
+          }
+        } catch {}
+      } else if (lastMtimeMs > yamlMtime + 5) {
+        // Offline GUI edit to state.json -> sync declarative config out to config.yaml
+        writeConfigYaml(loaded);
+      }
+    } else {
+      writeConfigYaml(loaded);
     }
+
+    return loaded;
   }
 
   let state = load();
 
   function syncIfChanged() {
-    const currentMtime = statMtimeMs();
-    if (currentMtime !== lastMtimeMs) {
+    const currentMtime = statMtimeMs(filePath);
+    const currentYamlMtime = statMtimeMs(configYamlPath);
+    if (currentMtime !== lastMtimeMs || currentYamlMtime !== lastYamlMtimeMs) {
+      if (currentYamlMtime !== lastYamlMtimeMs && currentYamlMtime > currentMtime) {
+        try {
+          const parsedYaml = parseYaml(fs.readFileSync(configYamlPath, "utf8"));
+          lastYamlMtimeMs = currentYamlMtime;
+          if (applyDeclarativeYamlToState(state, parsedYaml)) {
+            save({ syncYaml: false });
+          }
+          return;
+        } catch {}
+      }
       state = load();
     }
   }
 
-  function save() {
+  function save({ syncYaml = false } = {}) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, filePath);
-    lastMtimeMs = statMtimeMs();
+    lastMtimeMs = statMtimeMs(filePath);
+    if (syncYaml) {
+      writeConfigYaml(state);
+    }
   }
 
   function orderedProviderIds() {
@@ -305,10 +440,93 @@ export function createStore({ dataDir } = {}) {
   return {
     dataDir: dir,
     filePath,
+    configYamlPath,
     adminTokenPath,
     pidFilePath,
     logFilePath,
     getAdminToken,
+
+    getPrivacy() {
+      syncIfChanged();
+      return normalizePrivacyConfig(state.privacy);
+    },
+
+    updatePrivacy(patch = {}) {
+      syncIfChanged();
+      const current = normalizePrivacyConfig(state.privacy);
+
+      if (patch.preset && PRIVACY_PRESETS[patch.preset]) {
+        const preset = structuredClone(PRIVACY_PRESETS[patch.preset]);
+        state.privacy = normalizePrivacyConfig({
+          ...preset,
+          notifications:
+            patch.notifications !== undefined
+              ? { ...current.notifications, ...patch.notifications }
+              : current.notifications,
+          aliases: patch.aliases !== undefined ? patch.aliases : current.aliases,
+          scopes: patch.scopes !== undefined ? patch.scopes : current.scopes,
+        });
+      } else {
+        const merged = {
+          ...current,
+          ...patch,
+          detectors: {
+            ...current.detectors,
+            ...(patch.detectors || {}),
+          },
+          notifications: {
+            ...current.notifications,
+            ...(patch.notifications || {}),
+          },
+          aliases: patch.aliases !== undefined ? patch.aliases : current.aliases,
+          scopes:
+            patch.scopes !== undefined
+              ? {
+                  providers: patch.scopes.providers ?? current.scopes.providers,
+                  models: patch.scopes.models ?? current.scopes.models,
+                }
+              : current.scopes,
+        };
+        if (
+          patch.mode === undefined &&
+          (patch.detectors ||
+            patch.ner !== undefined ||
+            patch.stripClientHeaders !== undefined ||
+            patch.forceZeroRetention !== undefined ||
+            patch.maskLocalPaths !== undefined)
+        ) {
+          if (current.mode === "off") merged.mode = "custom";
+        }
+        state.privacy = normalizePrivacyConfig(merged);
+      }
+
+      save({ syncYaml: true });
+      return state.privacy;
+    },
+
+    getPrivacyStats() {
+      syncIfChanged();
+      return state.privacyStats || defaultPrivacyStats();
+    },
+
+    recordPrivacyEvent({ maskedCount = 0, blockedCategory = null, counts = {} } = {}) {
+      syncIfChanged();
+      if (!state.privacyStats) state.privacyStats = defaultPrivacyStats();
+      if (maskedCount > 0) {
+        state.privacyStats.maskedTotal += maskedCount;
+      }
+      if (blockedCategory) {
+        state.privacyStats.blockedTotal += 1;
+        state.privacyStats.byCategory[blockedCategory] =
+          (state.privacyStats.byCategory[blockedCategory] || 0) + 1;
+      }
+      for (const [cat, n] of Object.entries(counts)) {
+        if (n > 0) {
+          state.privacyStats.byCategory[cat] = (state.privacyStats.byCategory[cat] || 0) + n;
+        }
+      }
+      save({ syncYaml: false });
+    },
 
     getProviderIds() {
       syncIfChanged();
@@ -382,7 +600,7 @@ export function createStore({ dataDir } = {}) {
       if (enabled !== undefined) state.outboundProxy.enabled = Boolean(enabled);
       if (urlHint !== undefined) state.outboundProxy.urlHint = urlHint;
       state.outboundProxy.updatedAt = new Date().toISOString();
-      save();
+      save({ syncYaml: true });
       return state.outboundProxy;
     },
 
@@ -430,7 +648,7 @@ export function createStore({ dataDir } = {}) {
         updatedAt: new Date().toISOString(),
         usage: existing?.usage || emptyProviderUsage(),
       };
-      save();
+      save({ syncYaml: true });
       return state.providers[id];
     },
 
@@ -485,7 +703,7 @@ export function createStore({ dataDir } = {}) {
           if (filtered.length > 0) k.allowedProviders = filtered;
         }
       }
-      save();
+      save({ syncYaml: true });
       return { removed: true, deletedCustom: true };
     },
 

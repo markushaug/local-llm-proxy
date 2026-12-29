@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
 
+import { CURATED_PROVIDER_MAP, lookupCatalogProvider } from "./provider-catalog.mjs";
+
 export const SERVICE_NAME = "local-llm-proxy";
 const SECURITY_TIMEOUT_MS = 5000;
 
@@ -9,6 +11,23 @@ const BUILTIN_ALIASES = {
   claude: "anthropic",
   gemini: "gemini",
   google: "gemini",
+  chatgpt: "chatgpt",
+  "openai-codex": "chatgpt",
+  codex: "chatgpt",
+  "sap-ai-core": "sap-ai-core",
+  aicore: "sap-ai-core",
+  sap: "sap-ai-core",
+  kilocode: "kilo",
+  "kilo-code": "kilo",
+  togetherai: "together",
+  "fireworks-ai": "fireworks",
+  moonshotai: "moonshot",
+  kimi: "moonshot",
+  zhipuai: "zai",
+  glm: "zai",
+  qwen: "alibaba",
+  grok: "xai",
+  hf: "huggingface",
 };
 
 const RESERVED_PROVIDER_IDS = new Set([
@@ -24,58 +43,8 @@ const RESERVED_PROVIDER_IDS = new Set([
 
 const CUSTOM_PROVIDER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
-export const KNOWN_PROVIDER_PRESETS = {
-  openrouter: {
-    label: "OpenRouter",
-    baseUrl: "https://openrouter.ai/api/v1",
-    protocol: "openai",
-  },
-  groq: {
-    label: "Groq",
-    baseUrl: "https://api.groq.com/openai/v1",
-    protocol: "openai",
-  },
-  deepseek: {
-    label: "DeepSeek",
-    baseUrl: "https://api.deepseek.com/v1",
-    protocol: "openai",
-  },
-  xai: {
-    label: "xAI (Grok)",
-    baseUrl: "https://api.x.ai/v1",
-    protocol: "openai",
-  },
-  mistral: {
-    label: "Mistral",
-    baseUrl: "https://api.mistral.ai/v1",
-    protocol: "openai",
-  },
-  together: {
-    label: "Together AI",
-    baseUrl: "https://api.together.xyz/v1",
-    protocol: "openai",
-  },
-  fireworks: {
-    label: "Fireworks",
-    baseUrl: "https://api.fireworks.ai/inference/v1",
-    protocol: "openai",
-  },
-  perplexity: {
-    label: "Perplexity",
-    baseUrl: "https://api.perplexity.ai",
-    protocol: "openai",
-  },
-  cerebras: {
-    label: "Cerebras",
-    baseUrl: "https://api.cerebras.ai/v1",
-    protocol: "openai",
-  },
-  ollama: {
-    label: "Ollama",
-    baseUrl: "http://127.0.0.1:11434/v1",
-    protocol: "openai",
-  },
-};
+export const KNOWN_PROVIDER_PRESETS = CURATED_PROVIDER_MAP;
+export { lookupCatalogProvider };
 
 export function normalizeProviderId(input) {
   if (!input || typeof input !== "string") return null;
