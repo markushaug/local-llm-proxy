@@ -45,7 +45,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleExecutable</key>
   <string>LocalLLMProxy</string>
   <key>CFBundleIdentifier</key>
-  <string>local.llmp.companion</string>
+  <string>com.haugmarkus.local-llm-proxy</string>
   <key>CFBundleName</key>
   <string>Local LLM Proxy</string>
   <key>CFBundleDisplayName</key>

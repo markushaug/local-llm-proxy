@@ -20,10 +20,10 @@ cask "local-llm-proxy" do
         must_succeed: false
   end
 
-  uninstall quit: "local.llmp.companion"
+  uninstall quit: "com.haugmarkus.local-llm-proxy"
 
   zap trash: [
     "~/.local-llm-proxy",
-    "~/Library/LaunchAgents/local.llmp.companion.plist",
+    "~/Library/LaunchAgents/com.haugmarkus.local-llm-proxy.plist",
   ]
 end

@@ -172,7 +172,7 @@ final class UpdateChecker: NSObject, ObservableObject {
 
     nonisolated static let repoOwner = "markushaug"
     nonisolated static let repoName = "local-llm-proxy"
-    nonisolated static let expectedBundleID = "local.llmp.companion"
+    nonisolated static let expectedBundleID = "com.haugmarkus.local-llm-proxy"
     nonisolated static let expectedDeveloperTeamID = "UQRGU2BFFE"
     static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/\(repoOwner)/\(repoName)/releases/latest")!
     static let releasesPageURL = URL(string: "https://github.com/\(repoOwner)/\(repoName)/releases")!

@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.1] - 2026-12-29
+
+### Changed
+- **Bundle & LaunchAgent identifier:** Migrated macOS `CFBundleIdentifier` and LaunchAgent label to reverse-DNS `com.haugmarkus.local-llm-proxy` (with automatic cleanup of legacy `local.llmp.companion.plist`).
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

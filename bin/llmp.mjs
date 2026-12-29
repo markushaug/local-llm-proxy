@@ -994,15 +994,12 @@ async function main() {
   }
 
   if (cmd === "login") {
-    const launchAgentPath = path.join(
-      os.homedir(),
-      "Library",
-      "LaunchAgents",
-      "local.llmp.companion.plist"
-    );
+    const launchAgentsDir = path.join(os.homedir(), "Library", "LaunchAgents");
+    const launchAgentPath = path.join(launchAgentsDir, "com.haugmarkus.local-llm-proxy.plist");
+    const legacyAgentPath = path.join(launchAgentsDir, "local.llmp.companion.plist");
     const arg = (positionals[1] || "").toLowerCase();
     if (!arg || arg === "status") {
-      const enabled = fs.existsSync(launchAgentPath);
+      const enabled = fs.existsSync(launchAgentPath) || fs.existsSync(legacyAgentPath);
       console.log(`Start at Login: ${enabled ? c.green("On") : c.dim("Off")}`);
       return;
     }
@@ -1010,13 +1007,18 @@ async function main() {
       if (!fs.existsSync(MACOS_APP_PATH)) {
         execFileSync("/bin/bash", [MACOS_BUILD_SCRIPT], { stdio: "inherit" });
       }
+      if (fs.existsSync(legacyAgentPath)) {
+        try {
+          fs.unlinkSync(legacyAgentPath);
+        } catch {}
+      }
       const binPath = path.join(MACOS_APP_PATH, "Contents", "MacOS", "LocalLLMProxy");
       const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>local.llmp.companion</string>
+  <string>com.haugmarkus.local-llm-proxy</string>
   <key>ProgramArguments</key>
   <array>
     <string>${binPath}</string>
@@ -1034,6 +1036,7 @@ async function main() {
     }
     if (arg === "off" || arg === "disable" || arg === "false") {
       if (fs.existsSync(launchAgentPath)) fs.unlinkSync(launchAgentPath);
+      if (fs.existsSync(legacyAgentPath)) fs.unlinkSync(legacyAgentPath);
       console.log(`${c.green("✓")} Start at Login disabled.`);
       return;
     }

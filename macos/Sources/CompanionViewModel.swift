@@ -29,13 +29,20 @@ final class CompanionViewModel: ObservableObject {
 
     let dataDir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local-llm-proxy")
     private let launchAgentURL: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/LaunchAgents/com.haugmarkus.local-llm-proxy.plist")
+    private let legacyLaunchAgentURL: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/LaunchAgents/local.llmp.companion.plist")
     private var pollTimer: Timer?
     private var sseTask: Task<Void, Never>?
     private var activeSurfaces = 0
 
     init() {
-        startAtLogin = FileManager.default.fileExists(atPath: launchAgentURL.path)
+        if FileManager.default.fileExists(atPath: legacyLaunchAgentURL.path) {
+            try? FileManager.default.removeItem(at: legacyLaunchAgentURL)
+            setStartAtLogin(true)
+        } else {
+            startAtLogin = FileManager.default.fileExists(atPath: launchAgentURL.path)
+        }
     }
 
     static let offlineCatalog: [CatalogProviderItem] = [
@@ -126,7 +133,7 @@ final class CompanionViewModel: ObservableObject {
             <plist version="1.0">
             <dict>
               <key>Label</key>
-              <string>local.llmp.companion</string>
+              <string>com.haugmarkus.local-llm-proxy</string>
               <key>ProgramArguments</key>
               <array>
                 <string>\(execPath)</string>
@@ -150,6 +157,7 @@ final class CompanionViewModel: ObservableObject {
             }
         } else {
             try? FileManager.default.removeItem(at: launchAgentURL)
+            try? FileManager.default.removeItem(at: legacyLaunchAgentURL)
             startAtLogin = false
         }
     }
