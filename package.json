@@ -1,6 +1,6 @@
 {
   "name": "local-llm-proxy",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "type": "module",
   "license": "MIT",
   "description": "Zero-dependency local LLM proxy for macOS — Keychain secrets, ChatGPT OAuth, 300+ providers, virtual tokens, quotas, zero-trust header/EXIF scrubbing, and sub-millisecond PII & secret masking.",
@@ -33,7 +33,7 @@
     "bin/",
     "src/",
     "macos/Sources/",
-    "macos/PrivacyNER.swift",
+    "macos/PrivacyNER/",
     "macos/GenerateIcon.swift",
     "macos/build.sh",
     "README.md",

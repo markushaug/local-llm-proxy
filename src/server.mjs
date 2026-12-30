@@ -17,7 +17,8 @@ import {
 } from "./keychain.mjs";
 import { createActivityLogger } from "./logger.mjs";
 import { fetchProviderModels, joinUpstreamUrl } from "./models.mjs";
-import { closeNerWorker } from "./ner-bridge.mjs";
+import { closeNerWorker, detectAppleNerSpans } from "./ner-bridge.mjs";
+import { downloadNeuralModel, getNeuralModelStatus } from "./neural-model.mjs";
 import { getFullProviderCatalog } from "./provider-catalog.mjs";
 import {
   createPrivacyVault,
@@ -295,6 +296,7 @@ export function createProxyServer({
             outboundProxy: store.getOutboundProxy(keychain),
             privacy: store.getPrivacy(),
             privacyStats: store.getPrivacyStats(),
+            neuralModel: getNeuralModelStatus(store.dataDir),
             deepInspect: logger.getDeepInspectStatus(),
             virtualKeys: store.listVirtualKeys(),
             recentActivity: logger.list(60),
@@ -333,6 +335,17 @@ export function createProxyServer({
               privacy: updated,
               privacyStats: store.getPrivacyStats(),
             });
+          }
+        }
+
+        if (pathname === "/_llmp/privacy/neural-model") {
+          if (method === "GET") {
+            return sendJson(res, 200, getNeuralModelStatus(store.dataDir));
+          }
+          if (method === "POST") {
+            const status = await downloadNeuralModel({ dataDir: store.dataDir });
+            await detectAppleNerSpans("Warm up Jane Doe", { engine: "neural" });
+            return sendJson(res, 200, getNeuralModelStatus(store.dataDir) || status);
           }
         }
 

@@ -15,6 +15,11 @@ final class CompanionViewModel: ObservableObject {
     @Published var outboundProxyTestStatus: String? = nil
     @Published var privacy: PrivacyConfig = .standard
     @Published var privacyStats = PrivacyStats(maskedTotal: 0, blockedTotal: 0, byCategory: [:])
+    @Published var neuralModel = NeuralModelStatus(installed: false, compiled: false, modelId: nil, license: nil)
+    @Published var downloadingNeuralModel = false
+    @Published var neuralDownloadProgress: Double = 0
+    @Published var neuralDownloadStatus: String = ""
+    @Published var neuralDownloadError: String? = nil
     @Published var deepInspect = DeepInspectStatus(active: false, expiresAt: nil, remainingSeconds: 0)
     @Published var configYamlPath: String? = nil
     @Published var virtualKeys: [VirtualKeyItem] = []
@@ -43,6 +48,7 @@ final class CompanionViewModel: ObservableObject {
         } else {
             startAtLogin = FileManager.default.fileExists(atPath: launchAgentURL.path)
         }
+        refreshNeuralModelFromDisk()
     }
 
     static let offlineCatalog: [CatalogProviderItem] = [
@@ -287,14 +293,14 @@ final class CompanionViewModel: ObservableObject {
         }
     }
 
-    private func readAdminToken() -> String? {
+    func readAdminToken() -> String? {
         let tokenURL = dataDir.appendingPathComponent("admin.token")
         guard let raw = try? String(contentsOf: tokenURL, encoding: .utf8) else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private func detectPort() -> Int {
+    func detectPort() -> Int {
         let pidURL = dataDir.appendingPathComponent("proxy.pid")
         if let data = try? Data(contentsOf: pidURL),
            let info = try? JSONDecoder().decode(PidInfo.self, from: data),
@@ -304,7 +310,7 @@ final class CompanionViewModel: ObservableObject {
         return 8787
     }
 
-    private func ipcRequest(path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 2.0) async throws -> (Int, Data) {
+    func ipcRequest(path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 2.0) async throws -> (Int, Data) {
         let port = detectPort()
         guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else {
             throw URLError(.badURL)
@@ -337,6 +343,11 @@ final class CompanionViewModel: ObservableObject {
             if let op = decoded.outboundProxy { outboundProxy = op }
             if let priv = decoded.privacy { privacy = priv }
             if let pstats = decoded.privacyStats { privacyStats = pstats }
+            if let nm = decoded.neuralModel {
+                neuralModel = nm
+            } else {
+                refreshNeuralModelFromDisk()
+            }
             if let di = decoded.deepInspect { deepInspect = di }
             if let yp = decoded.configYamlPath { configYamlPath = yp }
             virtualKeys = decoded.virtualKeys
@@ -353,9 +364,10 @@ final class CompanionViewModel: ObservableObject {
         }
 
         loadOfflineDiskState()
+        refreshNeuralModelFromDisk()
     }
 
-    private func setRunning(_ running: Bool, pid: Int?) {
+    func setRunning(_ running: Bool, pid: Int?) {
         let changed = (proxyRunning != running)
         proxyRunning = running
         proxyPid = pid
@@ -364,7 +376,7 @@ final class CompanionViewModel: ObservableObject {
         }
     }
 
-    private func sortProviders(_ list: [ProviderItem]) -> [ProviderItem] {
+    func sortProviders(_ list: [ProviderItem]) -> [ProviderItem] {
         let builtIns = CompanionViewModel.providerOrder.compactMap { id in
             list.first(where: { $0.id == id })
         }
@@ -376,7 +388,7 @@ final class CompanionViewModel: ObservableObject {
 
     // MARK: - Offline Disk Fallback
 
-    private func loadDiskStateStruct() -> DiskState {
+    func loadDiskStateStruct() -> DiskState {
         let stateURL = dataDir.appendingPathComponent("state.json")
         var defaultMap: [String: DiskProviderRecord] = [:]
         for (id, def) in CompanionViewModel.defaultProviders {
@@ -392,7 +404,7 @@ final class CompanionViewModel: ObservableObject {
         return decoded
     }
 
-    private func saveDiskStateStruct(_ disk: DiskState) throws {
+    func saveDiskStateStruct(_ disk: DiskState) throws {
         try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let stateURL = dataDir.appendingPathComponent("state.json")
         let encoder = JSONEncoder()
@@ -402,7 +414,7 @@ final class CompanionViewModel: ObservableObject {
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateURL.path)
     }
 
-    private func loadOfflineDiskState() {
+    func loadOfflineDiskState() {
         let disk = loadDiskStateStruct()
         var items: [ProviderItem] = CompanionViewModel.providerOrder.map { id in
             let rec = disk.providers[id]
@@ -466,748 +478,4 @@ final class CompanionViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Actions
-
-    func saveProviderKey(id: String, rawKey: String) async {
-        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            flash("Clipboard is empty")
-            return
-        }
-        providerTests[id] = nil
-        if proxyRunning,
-           let (code, _) = try? await ipcRequest(path: "/_llmp/providers/\(id)", method: "PUT", body: ["apiKey": trimmed]),
-           code == 200 {
-            flash("Saved to Keychain")
-            await refresh()
-            return
-        }
-        do {
-            try KeychainCLI.setSecret(provider: id, secret: trimmed)
-            var disk = loadDiskStateStruct()
-            var rec: DiskProviderRecord
-            if let existing = disk.providers[id] {
-                rec = existing
-            } else if let def = CompanionViewModel.defaultProviders[id] {
-                rec = DiskProviderRecord(id: id, label: def.label, baseUrl: def.url, protocolType: id, builtIn: true, keyHint: nil, updatedAt: nil)
-            } else {
-                flash("Configure Base URL first")
-                return
-            }
-            rec.keyHint = trimmed == "local" ? "local" : KeychainCLI.maskSecret(trimmed)
-            rec.updatedAt = ISO8601DateFormatter().string(from: Date())
-            disk.providers[id] = rec
-            try saveDiskStateStruct(disk)
-            flash("Saved to Keychain")
-            await refresh()
-        } catch {
-            flash(error.localizedDescription)
-        }
-    }
-
-    func startChatGptOAuth() async -> String? {
-        guard proxyRunning else {
-            return "Start the local proxy first to sign in with ChatGPT."
-        }
-        guard let (code, data) = try? await ipcRequest(path: "/_llmp/oauth/chatgpt/start", method: "POST", timeout: 5.0) else {
-            return "Could not start ChatGPT OAuth flow."
-        }
-        if code == 200,
-           let resp = try? JSONDecoder().decode(OAuthStartResponse.self, from: data),
-           let urlStr = resp.authorizeUrl,
-           let url = URL(string: urlStr) {
-            NSWorkspace.shared.open(url)
-            return nil
-        }
-        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let err = obj["error"] as? String {
-            return err
-        }
-        return "Failed to start ChatGPT sign-in."
-    }
-
-    func pollChatGptOAuthStatus() async -> OAuthStatusResponse? {
-        guard proxyRunning else { return nil }
-        if let (code, data) = try? await ipcRequest(path: "/_llmp/oauth/chatgpt/status", method: "GET", timeout: 3.0),
-           code == 200,
-           let decoded = try? JSONDecoder().decode(OAuthStatusResponse.self, from: data) {
-            if decoded.status == "completed" {
-                await refresh()
-            }
-            return decoded
-        }
-        return nil
-    }
-
-    func importCodexSession() async -> String? {
-        guard proxyRunning else {
-            return "Start the local proxy first."
-        }
-        guard let (code, data) = try? await ipcRequest(path: "/_llmp/oauth/chatgpt/import-codex", method: "POST", timeout: 5.0) else {
-            return "Failed to contact proxy."
-        }
-        if code == 200 {
-            await refresh()
-            return nil
-        }
-        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let err = obj["error"] as? String {
-            return err
-        }
-        return "No ~/.codex/auth.json session found."
-    }
-
-    func saveSapAiCore(serviceKeyJson: String, resourceGroup: String) async -> String? {
-        let trimmed = serviceKeyJson.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rg = resourceGroup.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "Paste or select your aicore-service-key.json file" }
-
-        if proxyRunning {
-            var payload: [String: Any] = [
-                "protocol": "sap-ai-core",
-                "label": "SAP AI Core",
-                "serviceKeyJson": trimmed
-            ]
-            if !rg.isEmpty { payload["resourceGroup"] = rg }
-            if let (code, data) = try? await ipcRequest(path: "/_llmp/providers/sap-ai-core", method: "PUT", body: payload, timeout: 5.0) {
-                if code == 200 {
-                    await refresh()
-                    return nil
-                }
-                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let err = obj["error"] as? String {
-                    return err
-                }
-            }
-        }
-
-        // Offline Keychain save fallback
-        guard let jsonData = trimmed.data(using: .utf8),
-              var obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
-              let serviceUrls = obj["serviceurls"] as? [String: Any],
-              let aiApiUrl = serviceUrls["AI_API_URL"] as? String,
-              obj["url"] as? String != nil,
-              obj["clientid"] as? String != nil,
-              obj["clientsecret"] as? String != nil else {
-            return "Invalid SAP AI Core service key JSON"
-        }
-
-        let finalRg = rg.isEmpty ? "default" : rg
-        obj["resourceGroup"] = finalRg
-        guard let normalizedData = try? JSONSerialization.data(withJSONObject: obj),
-              let normalizedStr = String(data: normalizedData, encoding: .utf8) else {
-            return "Could not encode service key"
-        }
-
-        do {
-            try KeychainCLI.setSecret(provider: "sap-ai-core", secret: normalizedStr)
-            let iz = obj["identityzone"] as? String
-            let hint = iz.map { "\($0) (\(finalRg))" } ?? "SAP AI Core (\(finalRg))"
-            var disk = loadDiskStateStruct()
-            let prev = disk.providers["sap-ai-core"]
-            disk.providers["sap-ai-core"] = DiskProviderRecord(
-                id: "sap-ai-core",
-                label: "SAP AI Core",
-                baseUrl: aiApiUrl.replacingOccurrences(of: "/+$", with: "", options: .regularExpression),
-                protocolType: "sap-ai-core",
-                builtIn: false,
-                keyHint: hint,
-                updatedAt: ISO8601DateFormatter().string(from: Date()),
-                usage: prev?.usage
-            )
-            try saveDiskStateStruct(disk)
-            await refresh()
-            return nil
-        } catch {
-            return error.localizedDescription
-        }
-    }
-
-    func saveCustomProvider(id: String, label: String, baseUrl: String, protocolType: String, rawKey: String?) async -> String? {
-        let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanUrl = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
-
-        guard !cleanId.isEmpty else { return "Provider ID is required" }
-        guard cleanId.range(of: "^[a-z0-9][a-z0-9_-]{0,31}$", options: .regularExpression) != nil else {
-            return "ID must use lowercase letters, numbers, - or _"
-        }
-        guard !cleanUrl.isEmpty, let parsed = URL(string: cleanUrl),
-              let scheme = parsed.scheme?.lowercased(), (scheme == "https" || scheme == "http"),
-              parsed.host != nil else {
-            return "Enter a valid http:// or https:// Base URL"
-        }
-
-        let isLocal = ["127.0.0.1", "localhost", "::1"].contains(parsed.host?.lowercased() ?? "")
-        let trimmedKey = rawKey?.trimmingCharacters(in: .whitespacesAndNewlines)
-        var effectiveKey = trimmedKey
-        if (effectiveKey == nil || effectiveKey!.isEmpty), isLocal, !KeychainCLI.hasSecret(provider: cleanId) {
-            effectiveKey = "local"
-        }
-
-        providerTests[cleanId] = nil
-
-        if proxyRunning {
-            var payload: [String: Any] = [
-                "id": cleanId,
-                "label": cleanLabel.isEmpty ? cleanId : cleanLabel,
-                "baseUrl": cleanUrl,
-                "protocol": protocolType
-            ]
-            if let k = effectiveKey, !k.isEmpty {
-                payload["apiKey"] = k
-            }
-            if let (code, data) = try? await ipcRequest(path: "/_llmp/providers/\(cleanId)", method: "PUT", body: payload) {
-                if code == 200 {
-                    await refresh()
-                    return nil
-                }
-                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let err = obj["error"] as? String {
-                    return err
-                }
-            }
-        }
-
-        do {
-            var hint: String? = nil
-            if let k = effectiveKey, !k.isEmpty {
-                try KeychainCLI.setSecret(provider: cleanId, secret: k)
-                hint = (k == "local") ? "local" : KeychainCLI.maskSecret(k)
-            } else if !KeychainCLI.hasSecret(provider: cleanId) {
-                return "API Key is required"
-            }
-
-            var disk = loadDiskStateStruct()
-            let prev = disk.providers[cleanId]
-            disk.providers[cleanId] = DiskProviderRecord(
-                id: cleanId,
-                label: cleanLabel.isEmpty ? cleanId : cleanLabel,
-                baseUrl: cleanUrl,
-                protocolType: protocolType,
-                builtIn: CompanionViewModel.providerOrder.contains(cleanId),
-                keyHint: hint ?? prev?.keyHint,
-                updatedAt: ISO8601DateFormatter().string(from: Date()),
-                usage: prev?.usage
-            )
-            try saveDiskStateStruct(disk)
-            await refresh()
-            return nil
-        } catch {
-            return error.localizedDescription
-        }
-    }
-
-    func removeProviderKey(id: String) async {
-        providerTests[id] = nil
-        if proxyRunning,
-           let (code, _) = try? await ipcRequest(path: "/_llmp/providers/\(id)", method: "DELETE"),
-           code == 200 {
-            await refresh()
-            return
-        }
-        KeychainCLI.deleteSecret(provider: id)
-        var disk = loadDiskStateStruct()
-        if CompanionViewModel.providerOrder.contains(id) {
-            disk.providers[id]?.keyHint = nil
-        } else {
-            disk.providers.removeValue(forKey: id)
-        }
-        try? saveDiskStateStruct(disk)
-        await refresh()
-    }
-
-    func saveOutboundProxy(rawUrl: String) async {
-        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            flash("Proxy URL is empty")
-            return
-        }
-        outboundProxyTestStatus = nil
-        if proxyRunning,
-           let (code, _) = try? await ipcRequest(path: "/_llmp/outbound-proxy", method: "PUT", body: ["url": trimmed, "enabled": true]),
-           code == 200 {
-            await refresh()
-            return
-        }
-        let withScheme = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
-        guard let parsed = URL(string: withScheme), let host = parsed.host, !host.isEmpty else {
-            flash("Invalid proxy URL")
-            return
-        }
-        let scheme = parsed.scheme ?? "http"
-        let port = parsed.port ?? (scheme == "https" ? 443 : (scheme.hasPrefix("socks5") ? 1080 : 8080))
-        let hasAuth = (parsed.user != nil || parsed.password != nil)
-        let hint = "\(scheme)://\(hasAuth ? "•••@" : "")\(host):\(port)"
-
-        do {
-            try KeychainCLI.setSecret(provider: "outbound-proxy", secret: withScheme)
-            var disk = loadDiskStateStruct()
-            disk.outboundProxy = DiskOutboundProxy(
-                enabled: true,
-                urlHint: hint,
-                updatedAt: ISO8601DateFormatter().string(from: Date())
-            )
-            try saveDiskStateStruct(disk)
-            await refresh()
-        } catch {
-            flash(error.localizedDescription)
-        }
-    }
-
-    func setOutboundProxyEnabled(_ enabled: Bool) async {
-        if proxyRunning,
-           let (code, _) = try? await ipcRequest(path: "/_llmp/outbound-proxy", method: "PUT", body: ["enabled": enabled]),
-           code == 200 {
-            await refresh()
-            return
-        }
-        var disk = loadDiskStateStruct()
-        var op = disk.outboundProxy ?? DiskOutboundProxy(enabled: false, urlHint: nil, updatedAt: nil)
-        op.enabled = enabled
-        op.updatedAt = ISO8601DateFormatter().string(from: Date())
-        disk.outboundProxy = op
-        try? saveDiskStateStruct(disk)
-        await refresh()
-    }
-
-    func removeOutboundProxy() async {
-        outboundProxyTestStatus = nil
-        if proxyRunning,
-           let (code, _) = try? await ipcRequest(path: "/_llmp/outbound-proxy", method: "DELETE"),
-           code == 200 {
-            await refresh()
-            return
-        }
-        KeychainCLI.deleteSecret(provider: "outbound-proxy")
-        var disk = loadDiskStateStruct()
-        disk.outboundProxy = DiskOutboundProxy(enabled: false, urlHint: nil, updatedAt: nil)
-        try? saveDiskStateStruct(disk)
-        await refresh()
-    }
-
-    func testOutboundProxy() async {
-        outboundProxyTestStatus = "Testing…"
-        if !proxyRunning {
-            outboundProxyTestStatus = "Proxy stopped"
-            return
-        }
-        if let (code, data) = try? await ipcRequest(path: "/_llmp/outbound-proxy/test", method: "POST", timeout: 10.0),
-           code == 200,
-           let res = try? JSONDecoder().decode(OutboundProxyTestResult.self, from: data) {
-            if res.ok, let ip = res.ip {
-                let ms = res.durationMs.map { " · \($0)ms" } ?? ""
-                outboundProxyTestStatus = "\(ip)\(ms)"
-            } else {
-                outboundProxyTestStatus = res.error ?? "Failed"
-            }
-        } else {
-            outboundProxyTestStatus = "Test failed"
-        }
-    }
-
-    func openConfigYaml() {
-        let yamlURL = dataDir.appendingPathComponent("config.yaml")
-        if !FileManager.default.fileExists(atPath: yamlURL.path) {
-            try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let defaultYaml = """
-            # Local LLM Proxy — Declarative Config
-            version: 1
-            privacy:
-              mode: \(privacy.mode)
-              rehydrate: \(privacy.rehydrate)
-              maskLocalPaths: \(privacy.maskLocalPaths)
-              ner: \(privacy.ner)
-            """
-            try? defaultYaml.write(to: yamlURL, atomically: true, encoding: .utf8)
-        }
-        NSWorkspace.shared.open(yamlURL)
-    }
-
-    func updatePrivacyPatch(_ payload: [String: Any]) async {
-        if proxyRunning,
-           let (code, _) = try? await ipcRequest(path: "/_llmp/privacy", method: "PATCH", body: payload),
-           code == 200 {
-            await refresh()
-            return
-        }
-        var disk = loadDiskStateStruct()
-        var cur = disk.privacy ?? privacy
-        if let preset = payload["preset"] as? String {
-            cur.mode = preset
-            if preset == "off" {
-                cur.ner = false
-                cur.maskLocalPaths = false
-                cur.stripClientHeaders = false
-                cur.forceZeroRetention = false
-            } else if preset == "standard" {
-                cur = PrivacyConfig(
-                    mode: "standard",
-                    rehydrate: true,
-                    stripClientHeaders: true,
-                    forceZeroRetention: false,
-                    requireOutboundProxy: false,
-                    maskLocalPaths: true,
-                    ner: false,
-                    detectors: .standard,
-                    aliases: cur.aliases,
-                    scopes: cur.scopes
-                )
-            } else if preset == "strict" {
-                cur = PrivacyConfig(
-                    mode: "strict",
-                    rehydrate: true,
-                    stripClientHeaders: true,
-                    forceZeroRetention: true,
-                    requireOutboundProxy: false,
-                    maskLocalPaths: true,
-                    ner: true,
-                    detectors: .standard,
-                    aliases: cur.aliases,
-                    scopes: cur.scopes
-                )
-            }
-        }
-        if let r = payload["rehydrate"] as? Bool { cur.rehydrate = r }
-        if let m = payload["maskLocalPaths"] as? Bool { cur.maskLocalPaths = m }
-        if let n = payload["ner"] as? Bool { cur.ner = n }
-        if let s = payload["stripClientHeaders"] as? Bool { cur.stripClientHeaders = s }
-        if let z = payload["forceZeroRetention"] as? Bool { cur.forceZeroRetention = z }
-        if let q = payload["requireOutboundProxy"] as? Bool { cur.requireOutboundProxy = q }
-        if let det = payload["detectors"] as? [String: String] {
-            if let v = det["secrets"] { cur.detectors.secrets = v }
-            if let v = det["emails"] { cur.detectors.emails = v }
-            if let v = det["phones"] { cur.detectors.phones = v }
-            if let v = det["ips"] { cur.detectors.ips = v }
-            if let v = det["creditCards"] { cur.detectors.creditCards = v }
-            if let v = det["ibans"] { cur.detectors.ibans = v }
-            if let v = det["ssns"] { cur.detectors.ssns = v }
-        }
-        if let notif = payload["notifications"] as? [String: Bool] {
-            var n = cur.effectiveNotifications
-            if let v = notif["onBlocked"] { n.onBlocked = v }
-            if let v = notif["onMasked"] { n.onMasked = v }
-            if let v = notif["sound"] { n.sound = v }
-            cur.notifications = n
-        }
-        if let al = payload["aliases"] as? [String: String] {
-            cur.aliases = al
-        }
-        disk.privacy = cur
-        try? saveDiskStateStruct(disk)
-        privacy = cur
-    }
-
-    func providerPrivacyMode(_ providerId: String) -> String {
-        if let ov = privacy.scopes?.providers?[providerId]?.mode {
-            return ov
-        }
-        return "inherit"
-    }
-
-    func setProviderPrivacyMode(providerId: String, mode: String) async {
-        var provScopes = privacy.scopes?.providers ?? [:]
-        if mode == "inherit" {
-            provScopes.removeValue(forKey: providerId)
-        } else {
-            var entry = provScopes[providerId] ?? PrivacyScopeOverride(mode: nil, requireOutboundProxy: nil)
-            entry.mode = mode
-            provScopes[providerId] = entry
-        }
-        var encodedScopes: [String: [String: Any]] = [:]
-        for (pid, ov) in provScopes {
-            var d: [String: Any] = [:]
-            if let m = ov.mode { d["mode"] = m }
-            if let r = ov.requireOutboundProxy { d["requireOutboundProxy"] = r }
-            encodedScopes[pid] = d
-        }
-        await updatePrivacyPatch(["scopes": ["providers": encodedScopes]])
-    }
-
-    func previewPrivacy(text: String) async -> PrivacyPreviewResponse? {
-        guard proxyRunning else { return nil }
-        if let (code, data) = try? await ipcRequest(
-            path: "/_llmp/privacy/preview",
-            method: "POST",
-            body: ["text": text],
-            timeout: 3.0
-        ),
-        code == 200,
-        let decoded = try? JSONDecoder().decode(PrivacyPreviewResponse.self, from: data) {
-            return decoded
-        }
-        return nil
-    }
-
-    func testProvider(id: String) async {
-        providerTests[id] = "Testing…"
-        if !proxyRunning {
-            providerTests[id] = "Proxy stopped"
-            return
-        }
-        if let (code, data) = try? await ipcRequest(path: "/_llmp/providers/\(id)/test", method: "POST", timeout: 8.0),
-           code == 200,
-           let res = try? JSONDecoder().decode(ProviderTestResult.self, from: data) {
-            providerTests[id] = res.message
-        } else {
-            providerTests[id] = "Test failed"
-        }
-    }
-
-    func setDeepInspect(minutes: Int) async {
-        guard proxyRunning else { return }
-        if let (code, data) = try? await ipcRequest(
-            path: "/_llmp/debug-inspect",
-            method: "POST",
-            body: ["minutes": minutes]
-        ),
-        code == 200,
-        let decoded = try? JSONDecoder().decode(DeepInspectStatus.self, from: data) {
-            deepInspect = decoded
-            await refresh()
-        }
-    }
-
-    func deleteActivity(id: String) async {
-        if proxyRunning,
-           let (code, _) = try? await ipcRequest(path: "/_llmp/activity/\(id)", method: "DELETE"),
-           code == 200 {
-            activity.removeAll(where: { $0.id == id })
-            return
-        }
-        activity.removeAll(where: { $0.id == id })
-        let actURL = dataDir.appendingPathComponent("activity.jsonl")
-        if activity.isEmpty {
-            try? FileManager.default.removeItem(at: actURL)
-        } else if let raw = try? String(contentsOf: actURL, encoding: .utf8) {
-            let kept = raw
-                .split(separator: "\n")
-                .filter { !$0.contains("\"\(id)\"") }
-                .joined(separator: "\n")
-            try? (kept.isEmpty ? "" : "\(kept)\n").write(to: actURL, atomically: true, encoding: .utf8)
-        }
-    }
-
-    func clearActivity() async {
-        if proxyRunning {
-            _ = try? await ipcRequest(path: "/_llmp/activity", method: "DELETE")
-        }
-        let actURL = dataDir.appendingPathComponent("activity.jsonl")
-        try? FileManager.default.removeItem(at: actURL)
-        activity = []
-    }
-
-    @discardableResult
-    func mintKey(name: String, allowedProviders: [String], maxRequests: Int?, maxTokens: Int?) async -> IPCMintResponse? {
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty else { return nil }
-        let provs = allowedProviders.isEmpty ? providers.map(\.id) : allowedProviders
-
-        if proxyRunning {
-            var payload: [String: Any] = [
-                "name": cleanName,
-                "allowedProviders": provs
-            ]
-            payload["maxRequests"] = maxRequests ?? NSNull()
-            payload["maxTokens"] = maxTokens ?? NSNull()
-            if let (code, data) = try? await ipcRequest(path: "/_llmp/keys", method: "POST", body: payload),
-               code == 201,
-               let minted = try? JSONDecoder().decode(IPCMintResponse.self, from: data) {
-                copyToClipboard(minted.token)
-                mintedToken = minted.token
-                await refresh()
-                return minted
-            }
-        }
-
-        var randomBytes = [UInt8](repeating: 0, count: 24)
-        _ = SecRandomCopyBytes(kSecRandomDefault, randomBytes.count, &randomBytes)
-        let hexToken = randomBytes.map { String(format: "%02x", $0) }.joined()
-        let token = "llmp_\(hexToken)"
-
-        var idBytes = [UInt8](repeating: 0, count: 6)
-        _ = SecRandomCopyBytes(kSecRandomDefault, idBytes.count, &idBytes)
-        let keyId = "vk_" + idBytes.map { String(format: "%02x", $0) }.joined()
-
-        let hashDigest = SHA256.hash(data: Data(token.utf8))
-        let hashHex = hashDigest.map { String(format: "%02x", $0) }.joined()
-
-        let item = VirtualKeyItem(
-            id: keyId,
-            name: cleanName,
-            tokenPrefix: "\(token.prefix(12))…",
-            tokenHash: hashHex,
-            allowedProviders: provs,
-            revoked: false,
-            quota: QuotaInfo(maxRequests: maxRequests, maxTokens: maxTokens),
-            usage: UsageInfo(requests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, lastUsedAt: nil, byProvider: [:]),
-            createdAt: ISO8601DateFormatter().string(from: Date())
-        )
-
-        var disk = loadDiskStateStruct()
-        disk.virtualKeys.insert(item, at: 0)
-        try? saveDiskStateStruct(disk)
-        copyToClipboard(token)
-        mintedToken = token
-        await refresh()
-        return IPCMintResponse(token: token, key: item)
-    }
-
-    func updateKey(id: String, allowedProviders: [String]? = nil, maxRequests: Int?? = nil, maxTokens: Int?? = nil, revoked: Bool? = nil, resetUsage: Bool = false) async {
-        if proxyRunning {
-            var payload: [String: Any] = [:]
-            if let ap = allowedProviders { payload["allowedProviders"] = ap }
-            if let mr = maxRequests { payload["maxRequests"] = mr ?? NSNull() }
-            if let mt = maxTokens { payload["maxTokens"] = mt ?? NSNull() }
-            if let rev = revoked { payload["revoked"] = rev }
-            if resetUsage { payload["resetUsage"] = true }
-            if let (code, _) = try? await ipcRequest(path: "/_llmp/keys/\(id)", method: "PATCH", body: payload),
-               code == 200 {
-                await refresh()
-                return
-            }
-        }
-
-        var disk = loadDiskStateStruct()
-        guard let idx = disk.virtualKeys.firstIndex(where: { $0.id == id }) else { return }
-        if let ap = allowedProviders, !ap.isEmpty { disk.virtualKeys[idx].allowedProviders = ap }
-        if let mr = maxRequests { disk.virtualKeys[idx].quota.maxRequests = mr }
-        if let mt = maxTokens { disk.virtualKeys[idx].quota.maxTokens = mt }
-        if let rev = revoked { disk.virtualKeys[idx].revoked = rev }
-        if resetUsage {
-            disk.virtualKeys[idx].usage = UsageInfo(requests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, lastUsedAt: nil, byProvider: [:])
-        }
-        try? saveDiskStateStruct(disk)
-        await refresh()
-    }
-
-    func deleteKey(id: String) async {
-        if proxyRunning,
-           let (code, _) = try? await ipcRequest(path: "/_llmp/keys/\(id)", method: "DELETE"),
-           code == 200 {
-            await refresh()
-            return
-        }
-        var disk = loadDiskStateStruct()
-        disk.virtualKeys.removeAll(where: { $0.id == id })
-        try? saveDiskStateStruct(disk)
-        await refresh()
-    }
-
-    func copyToClipboard(_ text: String) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-    }
-
-    // MARK: - Daemon Start / Stop
-
-    private func discoverNodeBinary() -> String? {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        var candidates: [String] = []
-
-        if let plistNode = Bundle.main.object(forInfoDictionaryKey: "LLMPNodePath") as? String,
-           !plistNode.isEmpty {
-            candidates.append(plistNode)
-        }
-
-        candidates.append(contentsOf: [
-            "/opt/homebrew/bin/node",
-            "/usr/local/bin/node",
-            "\(home)/.volta/bin/node",
-            "\(home)/.local/share/fnm/aliases/default/bin/node",
-            "\(home)/.asdf/shims/node",
-            "\(home)/.mise/shims/node"
-        ])
-
-        let nvmDir = "\(home)/.nvm/versions/node"
-        if let entries = try? FileManager.default.contentsOfDirectory(atPath: nvmDir) {
-            let sorted = entries.sorted(by: { $0.localizedStandardCompare($1) == .orderedDescending })
-            for ver in sorted {
-                candidates.append("\(nvmDir)/\(ver)/bin/node")
-            }
-        }
-
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
-            return path
-        }
-        return nil
-    }
-
-    private func resolveRuntime() -> (node: String, server: String)? {
-        let runtimeURL = dataDir.appendingPathComponent("runtime.json")
-        if let data = try? Data(contentsOf: runtimeURL),
-           let info = try? JSONDecoder().decode(RuntimeInfo.self, from: data),
-           FileManager.default.isExecutableFile(atPath: info.nodePath),
-           FileManager.default.fileExists(atPath: info.serverPath) {
-            return (info.nodePath, info.serverPath)
-        }
-
-        let bundledServer = Bundle.main.resourceURL?
-            .appendingPathComponent("runtime/src/server.mjs").path
-        let plistServer = Bundle.main.object(forInfoDictionaryKey: "LLMPServerPath") as? String
-
-        let serverPath: String? = [bundledServer, plistServer]
-            .compactMap { $0 }
-            .first(where: { !$0.isEmpty && FileManager.default.fileExists(atPath: $0) })
-
-        guard let server = serverPath, let node = discoverNodeBinary() else {
-            return nil
-        }
-        return (node, server)
-    }
-
-    func toggleProxy() async {
-        isBusy = true
-        defer { isBusy = false }
-
-        if proxyRunning {
-            let pidURL = dataDir.appendingPathComponent("proxy.pid")
-            var targetPid: Int32? = proxyPid.map { Int32($0) }
-            if targetPid == nil,
-               let data = try? Data(contentsOf: pidURL),
-               let info = try? JSONDecoder().decode(PidInfo.self, from: data) {
-                targetPid = info.pid
-            }
-            if let pid = targetPid {
-                kill(pid, SIGTERM)
-                for _ in 0..<18 {
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                    if kill(pid, 0) != 0 { break }
-                }
-            }
-            await refresh()
-        } else {
-            guard let rt = resolveRuntime() else {
-                flash("Start once via `llmp start`")
-                return
-            }
-            try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let logURL = dataDir.appendingPathComponent("proxy.log")
-            if !FileManager.default.fileExists(atPath: logURL.path) {
-                FileManager.default.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-            }
-            let logHandle = try? FileHandle(forWritingTo: logURL)
-            _ = try? logHandle?.seekToEnd()
-
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: rt.node)
-            proc.arguments = [rt.server]
-            if let logHandle = logHandle {
-                proc.standardOutput = logHandle
-                proc.standardError = logHandle
-            }
-            do {
-                try proc.run()
-                for _ in 0..<22 {
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                    await refresh()
-                    if proxyRunning { return }
-                }
-            } catch {
-                flash(error.localizedDescription)
-            }
-        }
-    }
 }

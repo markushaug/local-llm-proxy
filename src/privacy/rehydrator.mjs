@@ -71,7 +71,41 @@ export function createPrivacyVault({ maxEntries = 2000, ttlMs = 30 * 60 * 1000 }
       case "address":
         surrogate = `Address_${n}`;
         break;
+      case "location":
+        surrogate = `Location_${n}`;
+        break;
+      case "contact":
+        surrogate = `Contact_${n}`;
+        break;
+      case "gov_id":
+        surrogate = `[GOV_ID_${n}]`;
+        break;
+      case "financial":
+        surrogate = `[FIN_${n}]`;
+        break;
+      case "network_id":
+        surrogate = `[NET_ID_${n}]`;
+        break;
+      case "record_id":
+        surrogate = `[REC_ID_${n}]`;
+        break;
+      case "dob":
+        surrogate = `[DOB_${n}]`;
+        break;
+      case "date":
+        surrogate = `[DATE_${n}]`;
+        break;
+      case "age":
+        surrogate = `[AGE_${n}]`;
+        break;
+      case "demographic":
+        surrogate = `[DEMO_${n}]`;
+        break;
+      case "other":
+        surrogate = `[PII_${n}]`;
+        break;
       case "secret":
+      case "neural_secret":
         surrogate = `[REDACTED_SECRET_${n}]`;
         break;
       default:
@@ -80,7 +114,7 @@ export function createPrivacyVault({ maxEntries = 2000, ttlMs = 30 * 60 * 1000 }
 
     pruneIfNeeded();
     forward.set(key, { surrogate, raw, category, ts: Date.now() });
-    if (category !== "secret") {
+    if (category !== "secret" && category !== "neural_secret") {
       reverse.set(surrogate, raw);
     }
     return surrogate;
@@ -88,13 +122,21 @@ export function createPrivacyVault({ maxEntries = 2000, ttlMs = 30 * 60 * 1000 }
 
   function cacheKeyFor(policyFingerprint, text) {
     if (!policyFingerprint || text.length < 64) return null;
-    const digest = crypto.createHash("sha1").update(policyFingerprint).update("\0").update(text).digest("hex");
+    const digest = crypto
+      .createHash("sha1")
+      .update(policyFingerprint)
+      .update(`:${forward.size}\0`)
+      .update(text)
+      .digest("hex");
     return digest;
   }
 
   return {
     mintSurrogate,
     reverseMap: reverse,
+    knownEntities() {
+      return forward.values();
+    },
     getCachedBlock(policyFingerprint, text) {
       const k = cacheKeyFor(policyFingerprint, text);
       return k ? blockCache.get(k) || null : null;

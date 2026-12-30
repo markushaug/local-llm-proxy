@@ -392,6 +392,13 @@ struct PidInfo: Codable {
     var port: Int
 }
 
+struct NeuralModelStatus: Codable, Equatable {
+    var installed: Bool
+    var compiled: Bool
+    var modelId: String?
+    var license: String?
+}
+
 struct IPCStateResponse: Codable {
     var pid: Int?
     var configYamlPath: String?
@@ -399,6 +406,7 @@ struct IPCStateResponse: Codable {
     var outboundProxy: OutboundProxyInfo?
     var privacy: PrivacyConfig?
     var privacyStats: PrivacyStats?
+    var neuralModel: NeuralModelStatus?
     var deepInspect: DeepInspectStatus?
     var virtualKeys: [VirtualKeyItem]
     var recentActivity: [ActivityItem]?

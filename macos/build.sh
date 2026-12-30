@@ -86,7 +86,8 @@ fi
   -target "$TARGET" \
   -framework Foundation \
   -framework NaturalLanguage \
-  "$SCRIPT_DIR/PrivacyNER.swift" \
+  -framework CoreML \
+  "$SCRIPT_DIR"/PrivacyNER/*.swift \
   -o "$MACOS_DIR/PrivacyNER"
 
 /usr/bin/swiftc \
@@ -96,6 +97,7 @@ fi
   -framework AppKit \
   -framework SwiftUI \
   -framework Security \
+  -framework CoreML \
   "$SCRIPT_DIR"/Sources/*.swift \
   -o "$MACOS_DIR/LocalLLMProxy"
 

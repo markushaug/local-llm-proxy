@@ -4,17 +4,21 @@ import SwiftUI
 
 struct PrivacyPaneView: View {
     @ObservedObject var vm: CompanionViewModel
-    @State private var addingAlias = false
-    @State private var editingProxySheet = false
-    @State private var sampleText = ""
-    @State private var previewResult: PrivacyPreviewResponse? = nil
-    @State private var previewTask: Task<Void, Never>? = nil
+    @State private var showPersonalDataSheet = false
+    @State private var showNeuralSheet = false
+    @State private var showAliasesSheet = false
+    @State private var showTestSheet = false
+    @State private var showProxySheet = false
 
-    private var piiEnabled: Bool {
-        vm.privacy.detectors.emails != "off" ||
-        vm.privacy.detectors.ibans != "off" ||
-        vm.privacy.detectors.creditCards != "off" ||
-        vm.privacy.detectors.phones != "off"
+    private var activeDetectorCount: Int {
+        let d = vm.privacy.detectors
+        return [d.emails, d.ibans, d.creditCards, d.phones, d.ips, d.ssns]
+            .filter { $0 != "off" }
+            .count
+    }
+
+    private var aliasCount: Int {
+        (vm.privacy.aliases ?? [:]).count
     }
 
     var body: some View {
@@ -25,12 +29,18 @@ struct PrivacyPaneView: View {
                         symbol: vm.privacy.mode == "off" ? "shield.slash" : "shield.lefthalf.filled",
                         active: vm.privacy.mode != "off",
                         tint: .green,
-                        size: 30
+                        size: 28
                     )
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Local Privacy Shield")
-                            .font(.system(size: 13, weight: .semibold))
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 5) {
+                            Text("Privacy Shield")
+                                .font(.system(size: 13, weight: .semibold))
+                            InfoHintButton(
+                                title: "Privacy Shield Presets",
+                                detail: "• Off: Forwards requests without body scanning or header scrubbing.\n• Standard (~0.18 ms): Deterministic regex & checksum scanner (blocks secrets, masks structured PII & /Users paths, strips SDK headers & image EXIF, rehydrates SSE replies).\n• Strict (~2.5 ms): Standard + free-text Name & Address NER (CoreML Apple Neural Engine if installed, otherwise macOS NaturalLanguage) + zero-retention flags."
+                            )
+                        }
                         Text("\(Fmt.exact(vm.privacyStats.maskedTotal)) masked · \(Fmt.exact(vm.privacyStats.blockedTotal)) blocked")
                             .font(.system(size: 11))
                             .monospacedDigit()
@@ -42,10 +52,7 @@ struct PrivacyPaneView: View {
                     Picker("", selection: Binding(
                         get: { ["off", "standard", "strict"].contains(vm.privacy.mode) ? vm.privacy.mode : "standard" },
                         set: { next in
-                            Task {
-                                await vm.updatePrivacyPatch(["preset": next])
-                                triggerPreview()
-                            }
+                            Task { await vm.updatePrivacyPatch(["preset": next]) }
                         }
                     )) {
                         Text("Off").tag("off")
@@ -55,142 +62,185 @@ struct PrivacyPaneView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .frame(width: 210)
-
-                    Button("config.yaml…") {
-                        vm.openConfigYaml()
-                    }
-                    .controlSize(.small)
                 }
                 .padding(.vertical, 2)
 
-                Picker("API Keys & Secrets", selection: Binding(
-                    get: { vm.privacy.detectors.secrets },
-                    set: { v in
-                        Task {
-                            await vm.updatePrivacyPatch(["detectors": ["secrets": v]])
-                            triggerPreview()
+                HStack(spacing: 6) {
+                    Text("API Keys & Passwords")
+                    InfoHintButton(
+                        title: "Secret & Credential Scanner",
+                        detail: "Scans prompts, system instructions, tool arguments, and tool schemas for OpenAI/Anthropic/Google/AWS/GitHub/Slack tokens, PEM private keys, JWTs, database connection URIs (postgres://user:pass@…), and high-entropy (≥ 3.15 bits/char) .env or log assignments (*_KEY=, *_SECRET=, *_PASSWORD=).\n\n• Block Request: Aborts locally with HTTP 400 before any upstream connection opens.\n• Mask: Replaces with irreversible [REDACTED_SECRET_N]."
+                    )
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { vm.privacy.detectors.secrets },
+                        set: { v in
+                            Task { await vm.updatePrivacyPatch(["detectors": ["secrets": v]]) }
                         }
+                    )) {
+                        Text("Block Request").tag("block")
+                        Text("Mask").tag("redact")
+                        Text("Allow").tag("off")
                     }
-                )) {
-                    Text("Block Outbound Request").tag("block")
-                    Text("Mask Secret").tag("redact")
-                    Text("Allow").tag("off")
+                    .labelsHidden()
+                    .frame(width: 140)
                 }
 
-                Toggle("Mask PII & Rehydrate Responses (Email, IBAN, Card, Phone, IP)", isOn: Binding(
-                    get: { piiEnabled },
-                    set: { on in
-                        let mode = on ? "redact" : "off"
-                        Task {
-                            await vm.updatePrivacyPatch([
-                                "rehydrate": true,
-                                "detectors": [
-                                    "emails": mode,
-                                    "phones": mode,
-                                    "ips": mode,
-                                    "creditCards": mode,
-                                    "ibans": mode,
-                                    "ssns": mode
-                                ]
-                            ])
-                            triggerPreview()
-                        }
+                HStack(spacing: 6) {
+                    Text("Personal & Financial Data")
+                    InfoHintButton(
+                        title: "Checksum-Validated PII & SSE Rehydration",
+                        detail: "Sub-millisecond (<0.2 ms, 99.2% precision) deterministic detectors:\n• Payment Cards: Luhn checksum + issuer IIN prefix validation\n• Bank IBANs: ISO-13616 length + Mod-97-10 arithmetic check\n• Emails, E.164/NANP Phones, IPv4/IPv6/MAC, and US SSNs\n\nReplaces matches with session-consistent surrogates in an ephemeral RAM vault and restores originals across split SSE streaming chunks."
+                    )
+                    Spacer()
+                    Text("\(activeDetectorCount)/6")
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Button("Customize…") {
+                        showPersonalDataSheet = true
                     }
-                ))
-
-                Toggle("Mask Local macOS Paths (/Users/…)", isOn: Binding(
-                    get: { vm.privacy.maskLocalPaths },
-                    set: { on in
-                        Task {
-                            await vm.updatePrivacyPatch(["maskLocalPaths": on])
-                            triggerPreview()
-                        }
-                    }
-                ))
-
-                Toggle("On-Device Name & Address NER (Apple NaturalLanguage)", isOn: Binding(
-                    get: { vm.privacy.ner },
-                    set: { on in
-                        Task {
-                            await vm.updatePrivacyPatch(["ner": on])
-                            triggerPreview()
-                        }
-                    }
-                ))
-
-                Toggle("Scrub SDK Fingerprint Headers & Request Zero-Retention", isOn: Binding(
-                    get: { vm.privacy.stripClientHeaders || vm.privacy.forceZeroRetention },
-                    set: { on in
-                        Task {
-                            await vm.updatePrivacyPatch(["stripClientHeaders": on, "forceZeroRetention": on])
-                        }
-                    }
-                ))
-            }
-
-            Section {
-                Toggle("Notify when a secret is blocked", isOn: Binding(
-                    get: { vm.privacy.effectiveNotifications.onBlocked },
-                    set: { on in
-                        Task { await vm.updatePrivacyPatch(["notifications": ["onBlocked": on]]) }
-                    }
-                ))
-
-                Toggle("Notify when PII is masked", isOn: Binding(
-                    get: { vm.privacy.effectiveNotifications.onMasked },
-                    set: { on in
-                        Task { await vm.updatePrivacyPatch(["notifications": ["onMasked": on]]) }
-                    }
-                ))
-
-                HStack {
-                    Toggle("Play sound", isOn: Binding(
-                        get: { vm.privacy.effectiveNotifications.sound },
+                    .controlSize(.small)
+                    Toggle("", isOn: Binding(
+                        get: { activeDetectorCount > 0 },
                         set: { on in
-                            Task { await vm.updatePrivacyPatch(["notifications": ["sound": on]]) }
+                            let mode = on ? "redact" : "off"
+                            Task {
+                                await vm.updatePrivacyPatch([
+                                    "detectors": [
+                                        "emails": mode,
+                                        "phones": mode,
+                                        "ips": mode,
+                                        "creditCards": mode,
+                                        "ibans": mode,
+                                        "ssns": mode
+                                    ]
+                                ])
+                            }
                         }
                     ))
+                    .labelsHidden()
+                }
+
+                HStack(spacing: 6) {
+                    Text("Names & Street Addresses")
+                    InfoHintButton(
+                        title: "On-Device Named-Entity Recognition (NER)",
+                        detail: "Detects unstructured human names, street addresses, national IDs, and customer/case IDs in free text — 100% locally on your Mac:\n\n• Built-in (0 MB): macOS NaturalLanguage (NLTagger + NSDataDetector) for basic English names & addresses.\n• Neural Engine AI (~241 MB): Native Swift CoreML FP16 Multilingual MiniLM token classifier running on Apple Neural Engine (~2.5 ms, 256-token sliding windows, Marginalized BIO Bayes decoding) across EN, DE, FR, ES, IT, NL & PT."
+                    )
                     Spacer()
-                    Button("Preview Shield") {
-                        ShieldNotifier.shared.show(
-                            kind: .masked,
-                            title: "Shield Masked 3 Items",
-                            detail: "cursor → Gemini (email, path, iban)",
-                            playSound: vm.privacy.effectiveNotifications.sound
-                        ) {
-                            vm.openPanel(.log)
+                    Button {
+                        showNeuralSheet = true
+                    } label: {
+                        if vm.downloadingNeuralModel {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.mini)
+                                Text("\(Int(vm.neuralDownloadProgress * 100))%")
+                                    .monospacedDigit()
+                            }
+                        } else if vm.neuralModel.installed {
+                            Label("Neural Engine", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                        } else {
+                            Text("Multilingual AI…")
                         }
                     }
                     .controlSize(.small)
+
+                    Toggle("", isOn: Binding(
+                        get: { vm.privacy.ner },
+                        set: { on in
+                            Task { await vm.updatePrivacyPatch(["ner": on]) }
+                        }
+                    ))
+                    .labelsHidden()
                 }
-            } header: {
-                Text("Shield Notifications")
+
+                HStack(spacing: 6) {
+                    Text("Hide Username in File Paths (/Users/…)")
+                    InfoHintButton(
+                        title: "Workspace Path Anonymizer",
+                        detail: "Rewrites /Users/<your-mac-username>/… and /home/<username>/… to /Users/anon/… across user messages, system prompts (CLAUDE.md / AGENTS.md), nested tool_calls JSON arguments, and tools[].function.description JSON Schemas. Restores real local paths in streamed tool calls and replies so coding agents continue reading/editing local files normally."
+                    )
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { vm.privacy.maskLocalPaths },
+                        set: { on in
+                            Task { await vm.updatePrivacyPatch(["maskLocalPaths": on]) }
+                        }
+                    ))
+                    .labelsHidden()
+                }
+
+                HStack(spacing: 6) {
+                    Text("Remove App, Device & Photo GPS Tracking")
+                    InfoHintButton(
+                        title: "Zero-Trust Wire Header & EXIF Scrubber",
+                        detail: "• HTTP Header Allowlist: Uses raw node:https sockets forwarding only content-type, accept, and provider auth — dropping x-stainless-*, x-opencode-*, client-id, session-id, traceparent, user-agent, x-title, http-referer, and Undici runtime headers.\n• Body Tracking: Strips top-level user & metadata fields and HMAC-salts prompt_cache_key with an ephemeral local key.\n• Multimodal EXIF: Losslessly strips eXIf/tEXt/iTXt/APP1/COM GPS & device chunks from Base64 PNG & JPEG images without re-encoding pixels."
+                    )
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { vm.privacy.stripClientHeaders },
+                        set: { on in
+                            Task { await vm.updatePrivacyPatch(["stripClientHeaders": on]) }
+                        }
+                    ))
+                    .labelsHidden()
+                }
+
+                HStack(spacing: 6) {
+                    Text("Ask Providers Not to Train on Prompts")
+                    InfoHintButton(
+                        title: "Per-Request Zero-Retention Flags",
+                        detail: "Injects provider-level opt-out flags into outbound JSON payloads where supported:\n• OpenAI: Sets \"store\": false (disables Stored Completions & eval logging).\n• OpenRouter: Sets \"provider\": { \"data_collection\": \"deny\" } (routes only to zero-retention upstream providers)."
+                    )
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { vm.privacy.forceZeroRetention },
+                        set: { on in
+                            Task { await vm.updatePrivacyPatch(["forceZeroRetention": on]) }
+                        }
+                    ))
+                    .labelsHidden()
+                }
             }
 
             Section {
-                HStack(spacing: 10) {
-                    IconTile(symbol: "network", active: vm.outboundProxy.enabled, size: 28)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text("Outbound IP Proxy")
-                                .font(.system(size: 13, weight: .medium))
-                            if let ipStatus = vm.outboundProxyTestStatus {
-                                Text(verbatim: ipStatus)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(Color.primary.opacity(0.06))
-                                    .clipShape(Capsule())
-                            }
-                        }
-                        Text(verbatim: vm.outboundProxy.configured ? (vm.outboundProxy.urlHint ?? "Saved in Keychain") : "Direct connection")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-
+                HStack(spacing: 6) {
+                    Text("Word Replacements")
+                    InfoHintButton(
+                        title: "Reversible Dictionary Aliases",
+                        detail: "Case-insensitive exact term replacements (e.g. AcmeBank → ProjectAtlas) applied across all outbound request fields and automatically reversed back to the real term in streamed SSE & JSON responses."
+                    )
                     Spacer()
+                    Text(aliasCount == 0 ? "None" : "\(aliasCount) active")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Button("Manage…") {
+                        showAliasesSheet = true
+                    }
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Outbound IP Proxy")
+                    InfoHintButton(
+                        title: "Upstream HTTP / SOCKS5 IP Tunnel",
+                        detail: "Tunnels all upstream LLM connections through an HTTP CONNECT, HTTPS, or SOCKS5 (remote DNS) proxy stored in macOS Keychain so providers see the proxy's exit IP instead of your home/office IP. Optional Kill Switch (in the ••• menu) blocks cloud calls with HTTP 503 if the tunnel is turned off."
+                    )
+                    if let ipStatus = vm.outboundProxyTestStatus {
+                        Text(verbatim: ipStatus)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.06))
+                            .clipShape(Capsule())
+                    }
+                    Spacer()
+                    Text(verbatim: vm.outboundProxy.configured ? (vm.outboundProxy.urlHint ?? "Keychain") : "Direct")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
 
                     if vm.outboundProxy.configured {
                         Toggle("", isOn: Binding(
@@ -198,20 +248,21 @@ struct PrivacyPaneView: View {
                             set: { on in Task { await vm.setOutboundProxyEnabled(on) } }
                         ))
                         .labelsHidden()
-                        .controlSize(.small)
 
                         Menu {
                             Button("Test Exit IP") {
                                 Task { await vm.testOutboundProxy() }
                             }
-                            Button("Change Proxy…") {
-                                editingProxySheet = true
-                            }
-                            Button("Paste from Clipboard") {
-                                let clip = NSPasteboard.general.string(forType: .string) ?? ""
-                                Task { await vm.saveOutboundProxy(rawUrl: clip) }
-                            }
+                            Toggle("Kill Switch (Block if Off)", isOn: Binding(
+                                get: { vm.privacy.requireOutboundProxy },
+                                set: { on in
+                                    Task { await vm.updatePrivacyPatch(["requireOutboundProxy": on]) }
+                                }
+                            ))
                             Divider()
+                            Button("Change Proxy…") {
+                                showProxySheet = true
+                            }
                             Button("Remove Proxy", role: .destructive) {
                                 Task { await vm.removeOutboundProxy() }
                             }
@@ -221,148 +272,60 @@ struct PrivacyPaneView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .menuStyle(.borderlessButton)
-                        .frame(width: 24)
+                        .frame(width: 22)
                     } else {
-                        Button("Paste") {
-                            let clip = NSPasteboard.general.string(forType: .string) ?? ""
-                            Task { await vm.saveOutboundProxy(rawUrl: clip) }
-                        }
-                        .controlSize(.small)
-
                         Button("Configure…") {
-                            editingProxySheet = true
+                            showProxySheet = true
                         }
                         .controlSize(.small)
                     }
                 }
-                .padding(.vertical, 2)
 
-                if vm.outboundProxy.configured {
-                    Toggle("Kill Switch (block cloud calls if IP proxy is off)", isOn: Binding(
-                        get: { vm.privacy.requireOutboundProxy },
+                HStack(spacing: 6) {
+                    Text("Shield Alerts")
+                    InfoHintButton(
+                        title: "Floating macOS Shield HUD",
+                        detail: "Shows a non-activating top-right macOS HUD banner whenever Privacy Shield blocks a leaked secret or masks sensitive items, without stealing keyboard focus."
+                    )
+                    Spacer()
+                    Button("Test Shield…") {
+                        showTestSheet = true
+                    }
+                    .controlSize(.small)
+
+                    Button("config.yaml…") {
+                        vm.openConfigYaml()
+                    }
+                    .controlSize(.small)
+
+                    Toggle("", isOn: Binding(
+                        get: { vm.privacy.effectiveNotifications.onBlocked || vm.privacy.effectiveNotifications.onMasked },
                         set: { on in
-                            Task { await vm.updatePrivacyPatch(["requireOutboundProxy": on]) }
+                            Task {
+                                await vm.updatePrivacyPatch([
+                                    "notifications": ["onBlocked": on, "onMasked": on]
+                                ])
+                            }
                         }
                     ))
+                    .labelsHidden()
                 }
-            } header: {
-                Text("IP Tunneling")
-            }
-
-            Section {
-                let aliasPairs = (vm.privacy.aliases ?? [:]).sorted(by: { $0.key < $1.key })
-                if aliasPairs.isEmpty {
-                    HStack {
-                        Text("No custom replacement terms")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Add Alias…") { addingAlias = true }
-                            .controlSize(.small)
-                    }
-                } else {
-                    ForEach(aliasPairs, id: \.key) { realTerm, safeAlias in
-                        HStack(spacing: 8) {
-                            Text(verbatim: realTerm)
-                                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            Image(systemName: "arrow.right")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.tertiary)
-                            Text(verbatim: safeAlias)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button {
-                                var next = vm.privacy.aliases ?? [:]
-                                next.removeValue(forKey: realTerm)
-                                Task {
-                                    await vm.updatePrivacyPatch(["aliases": next])
-                                    triggerPreview()
-                                }
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            } header: {
-                HStack {
-                    Text("Custom Aliases (Reversible)")
-                    Spacer()
-                    if !(vm.privacy.aliases ?? [:]).isEmpty {
-                        Button("Add Alias…") { addingAlias = true }
-                            .controlSize(.small)
-                    }
-                }
-            }
-
-            Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        TextField(
-                            "Paste any prompt to test PII & secret masking locally…",
-                            text: $sampleText
-                        )
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .onChange(of: sampleText) { _, _ in
-                            triggerPreview()
-                        }
-
-                        Button("Sample") {
-                            let user = NSUserName()
-                            let demoKey = ["sk", "proj", "8f92kL4mN9pQ2xR7vT5wY1zA3bC6"].joined(separator: "-")
-                            let demoIban = ["DE89", "3704", "0044", "0532", "0130", "00"].joined()
-                            sampleText = "Email \(user)@client.de from /Users/\(user)/acme using \(demoKey) (IBAN \(demoIban))"
-                        }
-                        .controlSize(.small)
-                    }
-
-                    if let res = previewResult, !sampleText.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 8) {
-                                Text("\(res.totalDetected) detected")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(res.totalDetected > 0 ? Color.green : Color.secondary)
-                                Text(String(format: "%.2fms", res.durationMs))
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                if res.wouldBlock, let cat = res.blockedCategory {
-                                    Text("Would Block (\(cat))")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(.orange)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(Color.orange.opacity(0.12))
-                                        .clipShape(Capsule())
-                                }
-                                Spacer()
-                            }
-
-                            Text(verbatim: res.sanitized)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                                .lineLimit(3)
-                        }
-                        .padding(8)
-                        .background(Color.primary.opacity(0.045))
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                }
-            } header: {
-                Text("Live Local Test")
             }
         }
         .formStyle(.grouped)
-        .sheet(isPresented: $addingAlias) {
-            AddAliasSheet(vm: vm) {
-                triggerPreview()
-            }
+        .sheet(isPresented: $showPersonalDataSheet) {
+            PersonalDataTypesSheet(vm: vm)
         }
-        .sheet(isPresented: $editingProxySheet) {
+        .sheet(isPresented: $showNeuralSheet) {
+            NeuralEngineSheet(vm: vm)
+        }
+        .sheet(isPresented: $showAliasesSheet) {
+            WordReplacementsSheet(vm: vm)
+        }
+        .sheet(isPresented: $showTestSheet) {
+            TestShieldSheet(vm: vm)
+        }
+        .sheet(isPresented: $showProxySheet) {
             SecretEntrySheet(
                 title: "Outbound IP Proxy",
                 label: "Proxy URL:",
@@ -372,66 +335,5 @@ struct PrivacyPaneView: View {
                 await vm.saveOutboundProxy(rawUrl: value)
             }
         }
-    }
-
-    private func triggerPreview() {
-        previewTask?.cancel()
-        let text = sampleText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
-            previewResult = nil
-            return
-        }
-        previewTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 90_000_000)
-            guard !Task.isCancelled else { return }
-            previewResult = await vm.previewPrivacy(text: text)
-        }
-    }
-}
-
-struct AddAliasSheet: View {
-    @ObservedObject var vm: CompanionViewModel
-    let onSaved: () -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var realTerm = ""
-    @State private var safeAlias = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("New Custom Alias")
-                .font(.headline)
-
-            Form {
-                TextField("Sensitive Term:", text: $realTerm, prompt: Text("AcmeBank, acme.internal"))
-                TextField("Outbound Alias:", text: $safeAlias, prompt: Text("ProjectAtlas, atlas.example"))
-            }
-            .formStyle(.columns)
-
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("Add Alias") {
-                    let r = realTerm.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let s = safeAlias.trimmingCharacters(in: .whitespacesAndNewlines)
-                    var next = vm.privacy.aliases ?? [:]
-                    next[r] = s
-                    Task {
-                        await vm.updatePrivacyPatch(["aliases": next])
-                        onSaved()
-                        dismiss()
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .disabled(
-                    realTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                    safeAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
-            }
-        }
-        .padding(20)
-        .frame(width: 400)
     }
 }

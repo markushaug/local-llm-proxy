@@ -54,7 +54,8 @@ export async function sanitizeText(text, effectivePolicy, vault, { captureDetail
   }
 
   const spans = await scanSensitiveSpans(text, effectivePolicy);
-  if (spans.length === 0) {
+  const hasKnown = typeof vault.knownEntities === "function" && (vault.size?.() || 0) > 0;
+  if (spans.length === 0 && !hasKnown) {
     const cleanRes = { text, blocked: null, counts: {}, totalMasked: 0, details: [] };
     if (!captureDetails) vault.setCachedBlock?.(effectivePolicy.policyFingerprint, text, cleanRes);
     return cleanRes;
@@ -105,6 +106,31 @@ export async function sanitizeText(text, effectivePolicy, vault, { captureDetail
     cursor = span.end;
   }
   out += text.slice(cursor);
+
+  // Session consistency sweep: if an entity (>= 5 chars) was already identified anywhere in this document/session,
+  // replace any remaining literal mentions (e.g. inside structured `key=value` log lines) with its exact surrogate.
+  if (typeof vault.knownEntities === "function") {
+    const known = [...vault.knownEntities()]
+      .filter((e) => e.raw && e.raw.length >= 5 && e.category !== "path")
+      .sort((a, b) => b.raw.length - a.raw.length);
+    for (const entry of known) {
+      if (!out.includes(entry.raw)) continue;
+      const parts = out.split(entry.raw);
+      const hits = parts.length - 1;
+      if (hits > 0) {
+        out = parts.join(entry.surrogate);
+        counts[entry.category] = (counts[entry.category] || 0) + hits;
+        if (captureDetails && details.length < 200) {
+          details.push({
+            category: entry.category,
+            action: "redact",
+            original: entry.raw,
+            replacement: entry.surrogate,
+          });
+        }
+      }
+    }
+  }
 
   const totalMasked = Object.values(counts).reduce((a, b) => a + b, 0);
   const result = { text: out, blocked: null, counts, totalMasked, details };
@@ -167,6 +193,39 @@ export async function sanitizeRequestPayload(
     }
   }
 
+  async function cleanJsonValue(val) {
+    if (blocked || val === null || val === undefined) return val;
+    if (typeof val === "string") return cleanStr(val);
+    if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i += 1) {
+        val[i] = await cleanJsonValue(val[i]);
+      }
+      return val;
+    }
+    if (typeof val === "object") {
+      for (const [k, v] of Object.entries(val)) {
+        val[k] = await cleanJsonValue(v);
+      }
+    }
+    return val;
+  }
+
+  async function cleanJsonArgumentsStr(argStr) {
+    if (typeof argStr !== "string" || !argStr || blocked) return argStr;
+    try {
+      const parsed = JSON.parse(argStr);
+      if (parsed && typeof parsed === "object") {
+        const beforeMasked = totalMasked;
+        const cleaned = await cleanJsonValue(parsed);
+        if (blocked) return argStr;
+        return totalMasked > beforeMasked ? JSON.stringify(cleaned) : argStr;
+      }
+    } catch {
+      // Not valid JSON — fall back to plain string sanitization
+    }
+    return cleanStr(argStr);
+  }
+
   async function cleanUnknownContent(node) {
     if (blocked || node === null || node === undefined) return node;
     if (typeof node === "string") return cleanStr(node);
@@ -181,11 +240,9 @@ export async function sanitizeRequestPayload(
       if (typeof node.content === "string" || Array.isArray(node.content)) {
         node.content = await cleanUnknownContent(node.content);
       }
-      if (typeof node.arguments === "string") node.arguments = await cleanStr(node.arguments);
+      if (typeof node.arguments === "string") node.arguments = await cleanJsonArgumentsStr(node.arguments);
       if (node.input && typeof node.input === "object") {
-        for (const [k, v] of Object.entries(node.input)) {
-          if (typeof v === "string") node.input[k] = await cleanStr(v);
-        }
+        node.input = await cleanJsonValue(node.input);
       }
 
       // Lossless Base64 image EXIF / PNG metadata stripping across OpenAI, Responses, Anthropic & Gemini
@@ -276,7 +333,7 @@ export async function sanitizeRequestPayload(
       if (Array.isArray(msg.tool_calls)) {
         for (const tc of msg.tool_calls) {
           if (typeof tc?.function?.arguments === "string") {
-            tc.function.arguments = await cleanStr(tc.function.arguments);
+            tc.function.arguments = await cleanJsonArgumentsStr(tc.function.arguments);
           }
         }
       }

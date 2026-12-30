@@ -20,9 +20,21 @@ const PRIORITY = {
   path: 78,
   phone: 72,
   ip: 68,
+  neural_secret: 66,
+  financial: 64,
+  gov_id: 62,
+  contact: 60,
+  network_id: 58,
+  dob: 57,
+  record_id: 56,
   person: 55,
+  address: 52,
   organization: 50,
-  address: 48,
+  location: 46,
+  date: 44,
+  age: 42,
+  demographic: 40,
+  other: 38,
 };
 
 export const PRIVACY_PRESETS = {
@@ -70,6 +82,26 @@ export const PRIVACY_PRESETS = {
     requireOutboundProxy: false,
     maskLocalPaths: true,
     ner: true,
+    nerEngine: "auto",
+    detectors: {
+      secrets: "block",
+      emails: "redact",
+      phones: "redact",
+      ips: "redact",
+      creditCards: "redact",
+      ibans: "redact",
+      ssns: "redact",
+    },
+  },
+  neural: {
+    mode: "neural",
+    rehydrate: true,
+    stripClientHeaders: true,
+    forceZeroRetention: true,
+    requireOutboundProxy: false,
+    maskLocalPaths: true,
+    ner: true,
+    nerEngine: "neural",
     detectors: {
       secrets: "block",
       emails: "redact",
@@ -104,13 +136,17 @@ export function normalizePrivacyConfig(raw) {
   const base = defaultPrivacyConfig();
   if (!raw || typeof raw !== "object") return base;
 
-  const mode = ["off", "standard", "strict", "custom"].includes(raw.mode) ? raw.mode : base.mode;
+  const mode = ["off", "standard", "strict", "neural", "custom"].includes(raw.mode)
+    ? raw.mode
+    : base.mode;
   const presetBase =
     mode === "off"
       ? PRIVACY_PRESETS.off
-      : mode === "strict"
-        ? PRIVACY_PRESETS.strict
-        : PRIVACY_PRESETS.standard;
+      : mode === "neural"
+        ? PRIVACY_PRESETS.neural
+        : mode === "strict"
+          ? PRIVACY_PRESETS.strict
+          : PRIVACY_PRESETS.standard;
 
   const detectors = { ...presetBase.detectors };
   if (raw.detectors && typeof raw.detectors === "object") {
@@ -179,6 +215,9 @@ export function normalizePrivacyConfig(raw) {
     maskLocalPaths:
       raw.maskLocalPaths !== undefined ? Boolean(raw.maskLocalPaths) : presetBase.maskLocalPaths,
     ner: raw.ner !== undefined ? Boolean(raw.ner) : presetBase.ner,
+    nerEngine: ["auto", "neural", "apple"].includes(raw.nerEngine)
+      ? raw.nerEngine
+      : presetBase.nerEngine || "auto",
     detectors,
     notifications,
     aliases,
@@ -213,13 +252,16 @@ export function resolveEffectivePrivacy(
       effective = { ...effective, ...structuredClone(PRIVACY_PRESETS.off) };
       return;
     }
-    if (ov.mode === "standard" || ov.mode === "strict") {
+    if (ov.mode === "standard" || ov.mode === "strict" || ov.mode === "neural") {
       const p = PRIVACY_PRESETS[ov.mode];
       effective = {
         ...effective,
         ...structuredClone(p),
         detectors: { ...p.detectors },
       };
+    }
+    if (["auto", "neural", "apple"].includes(ov.nerEngine)) {
+      effective.nerEngine = ov.nerEngine;
     }
     for (const boolKey of [
       "rehydrate",
@@ -259,6 +301,7 @@ export function resolveEffectivePrivacy(
     d: effective.detectors,
     m: effective.maskLocalPaths,
     n: effective.ner,
+    ne: effective.nerEngine,
     a: effective.aliases,
   });
 
@@ -276,15 +319,20 @@ const DB_URI_SECRET_RE =
   /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps):\/\/[^:\s/@"']+:([^@\s/"']{4,})@[^\s"']+/gi;
 
 const CONTEXT_SECRET_RE =
-  /\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)\b\s*[:=]\s*(?:"([^"\r\n]{10,128})"|'([^'\r\n]{10,128})'|([^\s"',;}\]\r\n]{12,128}))/gi;
+  /(?:\b|[A-Za-z0-9]+[_-])(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|presented[_-]?key)\b\s*[:=]\s*(?:"([^"\r\n]{10,128})"|'([^'\r\n]{10,128})'|([^\s"',;}\]\r\n]{10,128}))/gi;
 
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,18}\b/g;
 const CARD_RE = /(?<!\d)(?:\d[ -]?){13,18}\d(?!\d)/g;
 const IBAN_RE = /\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b/g;
 const SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
 const IPV4_RE = /(?<![\d.vV])(?:\d{1,3}\.){3}\d{1,3}(?!\.\d|\d)/g;
+const MAC_ADDR_RE = /\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b/g;
+const IPV6_RE =
+  /\b(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|[0-9A-Fa-f]{1,4}::(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})\b/g;
 const PHONE_RE =
-  /(?:(?<=\s|^|[("'])(\+\d{1,3}[\s.-]?(?:\(\d{1,4}\)[\s.-]?)?\d{2,4}[\s.-]?\d{3,4}[\s.-]?\d{2,4})\b|\b(\(\d{3}\)\s*\d{3}[\s.-]\d{4})\b)/g;
+  /(?:(?<=\s|^|[("':])(\+\d{1,3}[\s.-]?(?:\(0?\d{1,4}\)[\s.-]?)?\d{1,4}(?:[\s.-]?\d{2,4}){2,4}(?:\s*(?:ext\.?|x)\s*\d{1,6})?)(?=\s|$|[)"',;.]|\b)|\b((?:1[\s.-])?\([2-9]\d{2}\)\s*\d{3}[\s.-]\d{4}(?:\s*(?:ext\.?|x)\s*\d{1,6})?|\b[2-9]\d{2}[\s.-]\d{3}[\s.-]\d{4}(?:\s*(?:ext\.?|x)\s*\d{1,6})?)\b)/gi;
+const CASE_DOCKET_RE =
+  /(?:\b(?:applications?|cases?|dockets?|files?|claims?|affaires?|requêtes?|beschwerden?)\s+(?:nos?\.?|n°|nr\.?)\s*|\(\s*(?:nos?\.?|n°|nr\.?)\s*)(\d{3,7}\/\d{2,4}(?:\s*(?:,|and|et|und)\s*\d{3,7}\/\d{2,4})*)/gi;
 
 const SYSTEM_USER = (() => {
   try {
@@ -301,24 +349,43 @@ const LOCAL_PATH_RE = (() => {
   return new RegExp(`\\/(?:Users|home)\\/${escaped}(?=\\/|\\b)`, "g");
 })();
 
-function resolveNonOverlapping(spans) {
+function resolveNonOverlapping(spans, text = "") {
   if (spans.length <= 1) return spans;
-  const byPriority = [...spans].sort((a, b) => {
-    const pa = PRIORITY[a.category] || 10;
-    const pb = PRIORITY[b.category] || 10;
-    if (pa !== pb) return pb - pa;
-    const la = a.end - a.start;
-    const lb = b.end - b.start;
-    if (la !== lb) return lb - la;
-    return a.start - b.start;
+  const sorted = [...spans].sort((a, b) => {
+    if (a.start !== b.start) return a.start - b.start;
+    if (b.end !== a.end) return b.end - a.end;
+    return (PRIORITY[b.category] || 10) - (PRIORITY[a.category] || 10);
   });
 
-  const accepted = [];
-  for (const cand of byPriority) {
-    const overlaps = accepted.some((ex) => cand.start < ex.end && cand.end > ex.start);
-    if (!overlaps) accepted.push(cand);
+  const merged = [];
+  for (const cand of sorted) {
+    if (merged.length === 0) {
+      merged.push({ ...cand });
+      continue;
+    }
+    const cur = merged[merged.length - 1];
+    if (cand.start >= cur.end) {
+      merged.push({ ...cand });
+      continue;
+    }
+
+    // Overlapping spans: preserve `block` policy and higher-priority category while taking same-line union so no character of an identifier leaks
+    const curPrio = PRIORITY[cur.category] || 10;
+    const candPrio = PRIORITY[cand.category] || 10;
+    if (cand.action === "block") cur.action = "block";
+    if (candPrio > curPrio) {
+      cur.category = cand.category;
+      if (cand.fixedAlias) cur.fixedAlias = cand.fixedAlias;
+    }
+    if (cand.end > cur.end && cur.category !== "alias" && cand.category !== "alias") {
+      const unionSlice = text ? text.slice(cur.start, cand.end) : "";
+      if (!unionSlice.includes("\n")) {
+        cur.end = cand.end;
+        if (text) cur.raw = unionSlice;
+      }
+    }
   }
-  return accepted.sort((a, b) => a.start - b.start);
+  return merged;
 }
 
 export async function scanSensitiveSpans(text, effectivePolicy) {
@@ -391,7 +458,8 @@ export async function scanSensitiveSpans(text, effectivePolicy) {
     while ((m = CONTEXT_SECRET_RE.exec(text)) !== null) {
       const val = m[1] || m[2] || m[3] || "";
       if (!val || PURE_HEX_RE.test(val) || isLikelyPlaceholder(val)) continue;
-      if (shannonEntropy(val) >= 3.55) {
+      const minEntropy = val.length <= 18 ? 3.15 : 3.45;
+      if (shannonEntropy(val) >= minEntropy) {
         const valOffset = m[0].lastIndexOf(val);
         const start = m.index + (valOffset >= 0 ? valOffset : 0);
         spans.push({ category: "secret", action, start, end: start + val.length, raw: val });
@@ -471,7 +539,7 @@ export async function scanSensitiveSpans(text, effectivePolicy) {
     }
   }
 
-  // 9. Public IPv4 Addresses
+  // 9. Network Identifiers (IPv4, IPv6, MAC Addresses) & Numbered Case/Docket IDs
   if (det.ips && det.ips !== "off") {
     IPV4_RE.lastIndex = 0;
     let m;
@@ -480,19 +548,55 @@ export async function scanSensitiveSpans(text, effectivePolicy) {
         spans.push({ category: "ip", action: det.ips, start: m.index, end: m.index + m[0].length, raw: m[0] });
       }
     }
+    MAC_ADDR_RE.lastIndex = 0;
+    while ((m = MAC_ADDR_RE.exec(text)) !== null) {
+      spans.push({ category: "network_id", action: det.ips, start: m.index, end: m.index + m[0].length, raw: m[0] });
+    }
+    IPV6_RE.lastIndex = 0;
+    while ((m = IPV6_RE.exec(text)) !== null) {
+      spans.push({ category: "network_id", action: det.ips, start: m.index, end: m.index + m[0].length, raw: m[0] });
+    }
   }
 
-  // 10. Optional On-Device Apple NaturalLanguage NER
+  // Numbered legal/administrative case & application references (e.g. `application no. 12345/06`, `(no. 48291/99)`)
+  if (effectivePolicy.mode !== "off") {
+    CASE_DOCKET_RE.lastIndex = 0;
+    let m;
+    while ((m = CASE_DOCKET_RE.exec(text)) !== null) {
+      const group = m[1];
+      if (!group) continue;
+      const groupOffset = m.index + m[0].lastIndexOf(group);
+      const idRe = /\d{3,7}\/\d{2,4}/g;
+      let sub;
+      while ((sub = idRe.exec(group)) !== null) {
+        const s = groupOffset + sub.index;
+        spans.push({
+          category: "record_id",
+          action: "redact",
+          start: s,
+          end: s + sub[0].length,
+          raw: sub[0],
+        });
+      }
+    }
+  }
+
+  // 10. Optional On-Device Neural Engine (CoreML) or Apple NaturalLanguage NER
   if (effectivePolicy.ner) {
-    const nerSpans = await detectAppleNerSpans(text);
+    const nerSpans = await detectAppleNerSpans(text, {
+      engine: effectivePolicy.nerEngine || "auto",
+    });
     for (const s of nerSpans) {
       if (s.start >= 0 && s.end <= text.length && s.end > s.start) {
         const raw = text.slice(s.start, s.end);
-        if (/^(?:Person|Org|Address)_\d+$/.test(raw)) continue;
+        if (/^(?:Person|Org|Address|Location|Contact)_\d+$/.test(raw)) continue;
+        if (/^\[(?:CARD|SSN|GOV_ID|FIN|NET_ID|REC_ID|DOB|DATE|AGE|DEMO|PII|REDACTED_SECRET)_\d+\]$/.test(raw)) {
+          continue;
+        }
         spans.push({ category: s.category, action: "redact", start: s.start, end: s.end, raw });
       }
     }
   }
 
-  return resolveNonOverlapping(spans);
+  return resolveNonOverlapping(spans, text);
 }

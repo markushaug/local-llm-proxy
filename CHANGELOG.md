@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.3.0] - 2026-12-30
+
+### Added
+- **Apple Neural Engine CoreML PII Classifier (`macos/PrivacyNER/`)** — Optional 1-click on-device FP16 multilingual token classifier (`llmp privacy download` or **Privacy → Multilingual AI…**) running natively in compiled Swift on the Apple Neural Engine (`~2.5 ms`, zero Python/Docker/ONNX Runtime) with pure-Swift SentencePiece Unigram Viterbi tokenization, Marginalized BIO Bayes decoding, and neural-prior-guarded document coreference across 7+ languages.
+- **Redesigned macOS `Privacy` pane** — Single-line uncluttered layout with `(i)` technical popovers on every setting, per-category **Personal & Financial Data** drill-down sheet, dedicated **On-Device Multilingual AI** sheet with live progress bar, **Word Replacements** manager, and **Test Shield** sheet.
+- **Expanded deterministic detectors & recursive tool-JSON AST scrubber** — Added recursive JSON argument parsing for nested `tool_calls`, IPv6 & MAC address detection, expanded NANP/international phone formats, formal case/docket reference grammar, and prefixed `.env`/log secret matching.
+- **Modular codebase refactor** — Split monolithic Swift and Node modules into focused, single-responsibility files (`macos/PrivacyNER/*`, `macos/Sources/*`, `src/proxy-*.mjs`, `src/cli-ui.mjs`, `src/neural-model.mjs`).
+
 ## [0.2.1] - 2026-12-29
 
 ### Changed
