@@ -34,7 +34,7 @@ final class NeuralPIIEngine {
 
     static let directTypes: Set<String> = [
         "PERSON", "CONTACT", "ADDRESS", "GOV_ID", "FINANCIAL",
-        "SECRET", "NETWORK_ID", "RECORD_ID", "DATE_OF_BIRTH", "ORGANIZATION"
+        "SECRET", "NETWORK_ID", "RECORD_ID", "DATE_OF_BIRTH"
     ]
 
     private static let categoryMap: [String: String] = [
@@ -562,6 +562,14 @@ final class NeuralPIIEngine {
         for sp in merged {
             guard let cat = Self.categoryMap[sp.rawType] else { continue }
             let sub = nsText.substring(with: NSRange(location: sp.start, length: sp.end - sp.start))
+            if sp.rawType == "PERSON" {
+                if ignoredTokens.contains(sub) { continue }
+                // Skip TypeScript/Swift generics & function calls like `Array<string>` or `Headers()`
+                if sp.end < u16Len {
+                    let nextU = u16Units[sp.end]
+                    if nextU == 0x3C || nextU == 0x28 || nextU == 0x5B { continue }
+                }
+            }
             out.append(EntitySpan(category: cat, start: sp.start, end: sp.end, text: sub, score: sp.score))
         }
         return out

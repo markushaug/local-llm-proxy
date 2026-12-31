@@ -343,6 +343,8 @@ export function createProxyServer({
             return sendJson(res, 200, getNeuralModelStatus(store.dataDir));
           }
           if (method === "POST") {
+            req.setTimeout(0);
+            res.setTimeout(0);
             const status = await downloadNeuralModel({ dataDir: store.dataDir });
             await detectAppleNerSpans("Warm up Jane Doe", { engine: "neural" });
             return sendJson(res, 200, getNeuralModelStatus(store.dataDir) || status);

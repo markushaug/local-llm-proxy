@@ -60,76 +60,103 @@ extension CompanionViewModel {
         defer { downloadingNeuralModel = false }
 
         let base = "https://huggingface.co/crp4222/privaite-pii-minilm/resolve/e7ea9dd38cd6d03198aeba57174a1d6d3a95618d"
-        let files: [(remote: String, local: String, label: String)] = [
+        let smallFiles: [(remote: String, local: String, label: String)] = [
             ("LICENSE", "LICENSE", "License"),
             ("NOTICE", "NOTICE", "Attribution"),
             ("config.json", "config.json", "Model config"),
-            ("tokenizer.json", "tokenizer.json", "Multilingual tokenizer (16 MB)"),
+            ("tokenizer.json", "tokenizer.json", "Multilingual tokenizer"),
             ("coreml/pilot_ane_256.mlpackage/Manifest.json", "pilot_ane_256.mlpackage/Manifest.json", "CoreML manifest"),
-            ("coreml/pilot_ane_256.mlpackage/Data/com.apple.CoreML/model.mlmodel", "pilot_ane_256.mlpackage/Data/com.apple.CoreML/model.mlmodel", "CoreML graph"),
-            ("coreml/pilot_ane_256.mlpackage/Data/com.apple.CoreML/weights/weight.bin", "pilot_ane_256.mlpackage/Data/com.apple.CoreML/weights/weight.bin", "FP16 Neural Engine weights (224 MB)")
+            ("coreml/pilot_ane_256.mlpackage/Data/com.apple.CoreML/model.mlmodel", "pilot_ane_256.mlpackage/Data/com.apple.CoreML/model.mlmodel", "CoreML graph")
         ]
+        let weightRemote = "coreml/pilot_ane_256.mlpackage/Data/com.apple.CoreML/weights/weight.bin"
+        let weightLocal = "pilot_ane_256.mlpackage/Data/com.apple.CoreML/weights/weight.bin"
 
-        let expectedTotalBytes: Double = 252_000_000
-        var downloadedTotal: Int64 = 0
+        let envToken = ProcessInfo.processInfo.environment["HF_TOKEN"]
+            ?? ProcessInfo.processInfo.environment["HUGGING_FACE_HUB_TOKEN"]
+        let authToken = (envToken?.isEmpty == false) ? envToken : nil
+
         let dir = neuralModelDir
         let fm = FileManager.default
 
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
-            for f in files {
+            var alreadyBytes: Int64 = 0
+            for f in smallFiles {
+                let dest = dir.appendingPathComponent(f.local)
+                if let sz = (try? fm.attributesOfItem(atPath: dest.path))?[.size] as? Int64, sz > 0 {
+                    alreadyBytes += sz
+                }
+            }
+            let weightDest = dir.appendingPathComponent(weightLocal)
+            if let sz = (try? fm.attributesOfItem(atPath: weightDest.path))?[.size] as? Int64, sz > 200_000_000 {
+                alreadyBytes += sz
+            }
+
+            let tracker = NeuralProgressTracker(alreadyOnDisk: alreadyBytes)
+
+            // 1. Download metadata, CoreML graph & gzip-compressed tokenizer (16.3 MB -> 3.8 MB wire transfer)
+            for f in smallFiles {
                 let dest = dir.appendingPathComponent(f.local)
                 if fm.fileExists(atPath: dest.path),
                    let sz = (try? fm.attributesOfItem(atPath: dest.path))?[.size] as? Int64,
                    sz > 0 {
-                    downloadedTotal += sz
-                    neuralDownloadProgress = min(0.92, Double(downloadedTotal) / expectedTotalBytes)
                     continue
                 }
-
                 try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                guard let url = URL(string: "\(base)/\(f.remote)") else { continue }
-                neuralDownloadStatus = "Downloading \(f.label)…"
-
-                let (asyncBytes, response) = try await URLSession.shared.bytes(from: url)
-                guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                    throw NSError(domain: "LLMP", code: 1, userInfo: [NSLocalizedDescriptionKey: "Download failed for \(f.local)"])
+                guard let url = URL(string: "\(base)/\(f.remote)") else {
+                    throw NeuralDownloadError.invalidURL("\(base)/\(f.remote)")
                 }
-
-                let tmpURL = dest.appendingPathExtension("part")
-                try? fm.removeItem(at: tmpURL)
-                fm.createFile(atPath: tmpURL.path, contents: nil)
-                let handle = try FileHandle(forWritingTo: tmpURL)
-                var buffer = Data()
-                buffer.reserveCapacity(262_144)
-                var lastUiUpdate = CFAbsoluteTimeGetCurrent()
-
-                for try await byte in asyncBytes {
-                    buffer.append(byte)
-                    if buffer.count >= 262_144 {
-                        try handle.write(contentsOf: buffer)
-                        downloadedTotal += Int64(buffer.count)
-                        buffer.removeAll(keepingCapacity: true)
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if now - lastUiUpdate > 0.12 {
-                            lastUiUpdate = now
-                            let mb = Double(downloadedTotal) / (1024 * 1024)
-                            neuralDownloadProgress = min(0.92, Double(downloadedTotal) / expectedTotalBytes)
-                            neuralDownloadStatus = String(format: "Downloading %@… %.0f / 241 MB", f.label, mb)
+                neuralDownloadStatus = "Downloading \(f.label)…"
+                let partURL = dest.appendingPathExtension("part")
+                let key = "small-\(f.local)"
+                let finalBytes = try await NeuralModelDownloader.streamWithRetry(
+                    urlProvider: { _ in url },
+                    partURL: partURL,
+                    range: nil,
+                    authToken: authToken,
+                    onProgress: { [weak self] curBytes in
+                        let box = self
+                        Task { @MainActor in
+                            let snap = await tracker.updateChunk(key: key, bytes: curBytes)
+                            if snap.shouldEmit {
+                                box?.neuralDownloadProgress = min(0.92, Double(snap.total) / NeuralModelDownloader.expectedTotalBytes)
+                            }
                         }
                     }
-                }
-                if !buffer.isEmpty {
-                    try handle.write(contentsOf: buffer)
-                    downloadedTotal += Int64(buffer.count)
-                }
-                try handle.close()
+                )
                 try? fm.removeItem(at: dest)
-                try fm.moveItem(at: tmpURL, to: dest)
+                try fm.moveItem(at: partURL, to: dest)
+                await tracker.commitChunk(key: key, finalBytes: finalBytes)
+                let snap = await tracker.updateChunk(key: "noop", bytes: 0, force: true)
+                await tracker.commitChunk(key: "noop", finalBytes: 0)
+                neuralDownloadProgress = min(0.92, Double(snap.total) / NeuralModelDownloader.expectedTotalBytes)
             }
 
-            // Compile `.mlpackage` -> `.mlmodelc` natively for this Mac's Apple Neural Engine
+            // 2. Download 224 MB FP16 Neural Engine weights via 6 parallel 16 MB resumable Range streams
+            let existingWeightSize = ((try? fm.attributesOfItem(atPath: weightDest.path))?[.size] as? Int64) ?? 0
+            if existingWeightSize < 200_000_000 {
+                guard let weightURL = URL(string: "\(base)/\(weightRemote)") else {
+                    throw NeuralDownloadError.invalidURL("\(base)/\(weightRemote)")
+                }
+                neuralDownloadStatus = "Downloading FP16 Neural Engine weights…"
+                try await NeuralModelDownloader.downloadSegmented(
+                    sourceURL: weightURL,
+                    dest: weightDest,
+                    label: "Neural Engine weights",
+                    authToken: authToken,
+                    tracker: tracker,
+                    onStatus: { [weak self] frac, status in
+                        let box = self
+                        Task { @MainActor in
+                            box?.neuralDownloadProgress = frac
+                            box?.neuralDownloadStatus = status
+                        }
+                    }
+                )
+            }
+
+            // 3. Compile `.mlpackage` -> `.mlmodelc` natively for this Mac's Apple Neural Engine
             let compiledDest = dir.appendingPathComponent("pilot_ane_256.mlmodelc")
             let pkgURL = dir.appendingPathComponent("pilot_ane_256.mlpackage")
             if !fm.fileExists(atPath: compiledDest.path), fm.fileExists(atPath: pkgURL.path) {
@@ -147,7 +174,7 @@ extension CompanionViewModel {
             refreshNeuralModelFromDisk()
             await updatePrivacyPatch(["ner": true])
         } catch {
-            neuralDownloadError = error.localizedDescription
+            neuralDownloadError = "\(error.localizedDescription) — progress saved, click again to resume."
             neuralDownloadStatus = ""
         }
     }

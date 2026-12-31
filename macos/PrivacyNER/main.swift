@@ -11,10 +11,15 @@ let ignoredTokens: Set<String> = [
     "Bearer", "Basic", "OpenAI", "Claude", "Anthropic", "Gemini", "Google",
     "Swift", "Python", "Node", "React", "Docker", "GitHub", "JSON", "YAML",
     "Mac", "macOS", "Apple", "Linux", "Windows", "True", "False", "Null",
-    "Admin", "User", "System", "Assistant", "Select", "Where", "From"
+    "Admin", "User", "System", "Assistant", "Select", "Where", "From",
+    "Array", "String", "Number", "Boolean", "Object", "Promise", "Record",
+    "Buffer", "Stream", "Error", "Headers", "Request", "Response", "State",
+    "Token", "Markdown", "OpenCode", "Paradev", "Keychain", "CoreML",
+    "Homebrew", "Vitest", "Glassgate", "Tavily", "Linear", "Notion",
+    "PostHog", "Cloudflare", "Local", "Proxy", "LocalLLMProxy"
 ]
 
-func runAppleNaturalLanguage(text: String) -> [EntitySpan] {
+func runAppleNaturalLanguage(text: String, includeQuasi: Bool = false) -> [EntitySpan] {
     var spans: [EntitySpan] = []
     guard text.count >= 3 && text.count <= 32_768 else { return spans }
 
@@ -43,7 +48,7 @@ func runAppleNaturalLanguage(text: String) -> [EntitySpan] {
         case .personalName:
             category = (matched.contains(" ") || matched.count >= 4) ? "person" : nil
         case .organizationName:
-            category = matched.count >= 4 ? "organization" : nil
+            category = (includeQuasi && matched.count >= 4) ? "organization" : nil
         default:
             category = nil
         }
@@ -124,11 +129,11 @@ while let rawLine = readLine(strippingNewline: true) {
             spans = neural.detect(text: req.text, includeQuasi: includeQuasi)
         } else {
             usedEngine = "apple"
-            spans = runAppleNaturalLanguage(text: req.text)
+            spans = runAppleNaturalLanguage(text: req.text, includeQuasi: includeQuasi)
         }
     } else {
         usedEngine = "apple"
-        spans = runAppleNaturalLanguage(text: req.text)
+        spans = runAppleNaturalLanguage(text: req.text, includeQuasi: includeQuasi)
     }
 
     let resp = ResponseLine(id: req.id, engine: usedEngine, spans: spans)

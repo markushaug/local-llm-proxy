@@ -215,6 +215,8 @@ export function normalizePrivacyConfig(raw) {
     maskLocalPaths:
       raw.maskLocalPaths !== undefined ? Boolean(raw.maskLocalPaths) : presetBase.maskLocalPaths,
     ner: raw.ner !== undefined ? Boolean(raw.ner) : presetBase.ner,
+    maskQuasiIdentifiers:
+      raw.maskQuasiIdentifiers !== undefined ? Boolean(raw.maskQuasiIdentifiers) : false,
     nerEngine: ["auto", "neural", "apple"].includes(raw.nerEngine)
       ? raw.nerEngine
       : presetBase.nerEngine || "auto",
@@ -270,6 +272,7 @@ export function resolveEffectivePrivacy(
       "requireOutboundProxy",
       "maskLocalPaths",
       "ner",
+      "maskQuasiIdentifiers",
     ]) {
       if (ov[boolKey] !== undefined) effective[boolKey] = Boolean(ov[boolKey]);
     }
@@ -301,6 +304,7 @@ export function resolveEffectivePrivacy(
     d: effective.detectors,
     m: effective.maskLocalPaths,
     n: effective.ner,
+    mq: effective.maskQuasiIdentifiers,
     ne: effective.nerEngine,
     a: effective.aliases,
   });
@@ -585,12 +589,17 @@ export async function scanSensitiveSpans(text, effectivePolicy) {
   if (effectivePolicy.ner) {
     const nerSpans = await detectAppleNerSpans(text, {
       engine: effectivePolicy.nerEngine || "auto",
+      includeQuasi: Boolean(effectivePolicy.maskQuasiIdentifiers),
     });
     for (const s of nerSpans) {
       if (s.start >= 0 && s.end <= text.length && s.end > s.start) {
         const raw = text.slice(s.start, s.end);
         if (/^(?:Person|Org|Address|Location|Contact)_\d+$/.test(raw)) continue;
-        if (/^\[(?:CARD|SSN|GOV_ID|FIN|NET_ID|REC_ID|DOB|DATE|AGE|DEMO|PII|REDACTED_SECRET)_\d+\]$/.test(raw)) {
+        if (
+          /^\[(?:PERSON|ORG|ADDR|LOC|CONTACT|CARD|SSN|GOV_ID|FIN|NET_ID|REC_ID|DOB|DATE|AGE|DEMO|PII|REDACTED_SECRET)_\d+\]$/.test(
+            raw
+          )
+        ) {
           continue;
         }
         spans.push({ category: s.category, action: "redact", start: s.start, end: s.end, raw });

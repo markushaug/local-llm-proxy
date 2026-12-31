@@ -75,9 +75,12 @@ async function main() {
         process.stdout.write(`  Downloading Apple Neural Engine CoreML PII model (${cur.modelId})…`);
         await downloadNeuralModel({
           dataDir: store.dataDir,
-          onProgress: ({ downloadedBytes }) => {
+          onProgress: ({ downloadedBytes, mbPerSec }) => {
             const mb = (downloadedBytes / (1024 * 1024)).toFixed(0);
-            process.stdout.write(`\r  Downloading Apple Neural Engine CoreML PII model… ${mb} MB   `);
+            const rate = mbPerSec && mbPerSec >= 0.05 ? ` (${mbPerSec.toFixed(1)} MB/s)` : "";
+            process.stdout.write(
+              `\r  Downloading Apple Neural Engine CoreML PII model… ${mb} / 240 MB${rate}      `
+            );
           },
         });
         process.stdout.write("\n");

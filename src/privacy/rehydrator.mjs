@@ -63,19 +63,19 @@ export function createPrivacyVault({ maxEntries = 2000, ttlMs = 30 * 60 * 1000 }
         surrogate = `[SSN_${n}]`;
         break;
       case "person":
-        surrogate = `Person_${n}`;
+        surrogate = `[PERSON_${n}]`;
         break;
       case "organization":
-        surrogate = `Org_${n}`;
+        surrogate = `[ORG_${n}]`;
         break;
       case "address":
-        surrogate = `Address_${n}`;
+        surrogate = `[ADDR_${n}]`;
         break;
       case "location":
-        surrogate = `Location_${n}`;
+        surrogate = `[LOC_${n}]`;
         break;
       case "contact":
-        surrogate = `Contact_${n}`;
+        surrogate = `[CONTACT_${n}]`;
         break;
       case "gov_id":
         surrogate = `[GOV_ID_${n}]`;
@@ -160,12 +160,21 @@ export function createPrivacyVault({ maxEntries = 2000, ttlMs = 30 * 60 * 1000 }
   };
 }
 
+function escapeRegex(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export function rehydrateText(text, reverseMap) {
   if (!text || typeof text !== "string" || !reverseMap || reverseMap.size === 0) return text;
   let out = text;
   const entries = [...reverseMap.entries()].sort((a, b) => b[0].length - a[0].length);
   for (const [surrogate, realVal] of entries) {
-    if (out.includes(surrogate)) {
+    if (!out.includes(surrogate)) continue;
+    // Prevent digit-ending surrogates (such as path or IP tokens) from matching inside multi-digit tokens
+    if (/\d$/.test(surrogate)) {
+      const re = new RegExp(`${escapeRegex(surrogate)}(?!\\d)`, "g");
+      out = out.replace(re, () => realVal);
+    } else {
       out = out.split(surrogate).join(realVal);
     }
   }
@@ -196,35 +205,46 @@ export function rehydrateJsonResponseText(rawText, reverseMap) {
   return JSON.stringify(walk(parsed));
 }
 
+const OPEN_DIGIT_TAIL_RE =
+  /(?:\/Users\/user_\d+|198\.51\.100\.\d+|(?:Person|Org|Address|Location|Contact)_\d+)$/;
+
 function createFieldHoldbackRehydrator(reverseMap) {
-  const entries = [...reverseMap.entries()].sort((a, b) => b[0].length - a[0].length);
-  const surrogates = entries.map(([k]) => k);
-  const maxLen = surrogates.reduce((m, s) => Math.max(m, s.length), 0);
   let carry = "";
 
-  function longestProperPrefixSuffix(str) {
-    const checkMax = Math.min(str.length, maxLen - 1);
-    for (let len = checkMax; len >= 1; len -= 1) {
-      const tail = str.slice(-len);
+  function computeHoldbackLen(rawStr) {
+    if (!rawStr || reverseMap.size === 0) return 0;
+    const surrogates = [...reverseMap.keys()];
+    const maxLen = surrogates.reduce((m, s) => Math.max(m, s.length), 0);
+
+    // 1. Hold back unterminated digit-ending surrogates until a non-digit boundary arrives
+    const openDigitMatch = rawStr.match(OPEN_DIGIT_TAIL_RE);
+    let bestHold = openDigitMatch ? openDigitMatch[0].length : 0;
+
+    // 2. Hold back any suffix that is a strict prefix of any known surrogate BEFORE replacing shorter prefixes
+    const checkMax = Math.min(rawStr.length, Math.max(0, maxLen - 1));
+    for (let len = checkMax; len > bestHold; len -= 1) {
+      const tail = rawStr.slice(-len);
       if (surrogates.some((s) => s.length > len && s.startsWith(tail))) {
-        return len;
+        bestHold = len;
+        break;
       }
     }
-    return 0;
+    return bestHold;
   }
 
   return {
     push(deltaStr) {
       if (typeof deltaStr !== "string") return deltaStr;
-      if (entries.length === 0) return deltaStr;
-      const combined = rehydrateText(carry + deltaStr, reverseMap);
-      const holdLen = longestProperPrefixSuffix(combined);
+      if (!reverseMap || reverseMap.size === 0) return deltaStr;
+      const rawCombined = carry + deltaStr;
+      const holdLen = computeHoldbackLen(rawCombined);
       if (holdLen > 0) {
-        carry = combined.slice(-holdLen);
-        return combined.slice(0, -holdLen);
+        const safeHead = rawCombined.slice(0, -holdLen);
+        carry = rawCombined.slice(-holdLen);
+        return safeHead ? rehydrateText(safeHead, reverseMap) : "";
       }
       carry = "";
-      return combined;
+      return rehydrateText(rawCombined, reverseMap);
     },
     flush() {
       if (!carry) return "";
