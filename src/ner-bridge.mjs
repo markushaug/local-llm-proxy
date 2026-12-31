@@ -114,7 +114,7 @@ function callNerRpc(proc, payload, timeoutMs) {
 
 export async function detectAppleNerSpans(
   text,
-  { engine = "auto", includeQuasi = true, timeoutMs = 8000 } = {}
+  { engine = "auto", includeQuasi = true, timeoutMs = 25000 } = {}
 ) {
   if (!text || text.length < 2 || text.length > NER_MAX_TOTAL_CHARS) return [];
   const proc = ensureWorker();
