@@ -5,8 +5,7 @@
 <h1 align="center">Local LLM Proxy</h1>
 
 <p align="center">
-  <strong>Keep your AI API keys in macOS Keychain — and your private data on your Mac.</strong><br>
-  One menu bar app for Claude, ChatGPT, Gemini, and 300+ AI providers. Stops secret leaks, masks personal data before it leaves your Mac, and puts it back into the reply.
+  <strong>Use any AI tool on your Mac — without handing out real API keys or leaking private data.</strong>
 </p>
 
 <p align="center">
@@ -16,24 +15,38 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License"></a>
 </p>
 
+Every AI coding agent and desktop app asks for your raw API keys — scattering live billing credentials across `.env` files while quietly sending the emails, client names, file paths, device details, and screenshot GPS tags it touches straight to cloud servers.
+
+**Local LLM Proxy** sits on your Mac between your apps and 300+ AI providers. Your real keys stay locked in **macOS Keychain**, accidental secret leaks are stopped before leaving your Mac, and personal data is swapped with placeholders on the way out and put back into the reply.
+
 <p align="center">
-  <img src="docs/hero.png" alt="Local LLM Proxy for macOS" width="900">
+  <img src="docs/hero.png" alt="Local LLM Proxy for macOS" width="940">
 </p>
 
 ---
 
-## Why
+## How It Works
 
 ```text
-Your app sends:          Email the Acme quote to jane@acme.example
+Your app sends:          Email the Acme quote to sarah@acme.com
 The AI provider sees:    Email the ProjectAtlas quote to <EMAIL_1>
-Your app gets back:      Here is the Acme quote for jane@acme.example.
+Your app gets back:      Here is the Acme quote for sarah@acme.com.
 ```
 
-- **Keys stay in macOS Keychain:** Connect ChatGPT (Plus/Pro), Claude, Gemini, OpenAI, OpenRouter, Ollama, or 300+ providers once. Give apps disposable `llmp_...` keys with spending or request limits.
-- **Private data stays local:** Emails, names, cards, IBANs, local `/Users/...` paths, and custom client names are masked on the way out and restored in streamed replies. Accidental `.env` secrets are blocked before leaving your Mac.
-- **No silent tracking:** Strips hidden device, project, session, and screenshot GPS metadata that coding tools attach in the background.
-- **Native & lightweight:** 1.9 MB signed Mac app — optional 1-click **Apple Neural Engine (CoreML)** upgrade for multilingual name, address &amp; ID detection in ~2.5 ms (no Docker, no Python).
+- **Keys stay in macOS Keychain:** Connect ChatGPT (Plus/Pro), Claude, Gemini, OpenAI, OpenRouter, Ollama, or 300+ providers once. Give each app its own revocable `llmp_...` key with spending or request limits.
+- **Personal data stays on your Mac:** Emails, names, addresses, IBANs, payment cards, `/Users/...` folder paths, and custom client words are masked before leaving your Mac and restored in streamed replies. Leaked `.env` secrets are blocked automatically.
+- **Hidden app & photo tracking removed:** Strips silent device, project, and session headers that AI SDKs attach in the background, plus GPS/EXIF location data inside uploaded screenshots and photos.
+- **1.9 MB native Mac app:** Runs natively in your menu bar and on Apple Silicon's Neural Engine — no Docker containers, no Python environments, no 3 GB background servers.
+
+---
+
+## Outperforms Heavy Privacy Proxies
+
+Because detection runs natively in compiled Swift on your Mac's **Apple Neural Engine** combined with mathematical checksum validators, Local LLM Proxy catches more personal data in **2.5 ms** than multi-gigabyte Python and Docker privacy gateways:
+
+<p align="center">
+  <img src="docs/benchmark.svg" alt="Local LLM Proxy Benchmark — 95.9% Direct PII Masked at 2.5 ms on Apple Neural Engine, 98.9% on Unseen Real Court Text, 0/10 Coding-Agent Wire Leaks" width="920">
+</p>
 
 ---
 
@@ -45,7 +58,7 @@ brew install --cask local-llm-proxy
 ```
 
 1. Open **Local LLM Proxy** in your menu bar, connect a provider, and click **New Key**.
-2. Point Claude Code, Codex, OpenCode, Cursor, or any SDK to `http://127.0.0.1:8787/v1` (or `http://127.0.0.1:8787` for Anthropic SDKs) with your `llmp_...` key.
+2. Point Claude Code, Codex, OpenCode, Cursor, or any SDK to `http://127.0.0.1:8787/v1` (or `http://127.0.0.1:8787` for Anthropic SDKs) using your `llmp_...` key.
 
 <details>
 <summary>Direct download, terminal-only setup &amp; build from source</summary>
@@ -53,7 +66,7 @@ brew install --cask local-llm-proxy
 <br>
 
 **Direct `.zip` download** (macOS 14+, Node.js 22+)  
-Grab `LocalLLMProxy-v*-macos-arm64.zip` from [Releases](https://github.com/markushaug/local-llm-proxy/releases/latest) and move `LocalLLMProxy.app` to `/Applications`.
+Download `LocalLLMProxy-v*-macos-arm64.zip` from [Releases](https://github.com/markushaug/local-llm-proxy/releases/latest) and move `LocalLLMProxy.app` to `/Applications`.
 
 **Terminal-only quick start**
 ```bash
@@ -83,7 +96,7 @@ open macos/LocalLLMProxy.app
 | `llmp provider login chatgpt` | Sign in with ChatGPT Plus / Pro |
 | `llmp provider add <id> [--paste]` | Connect `gemini`, `claude`, `openai`, `openrouter`, `ollama`, or 300+ (`llmp provider catalog`) |
 | `llmp key mint <name> [--copy]` | Create a scoped virtual key (`--providers`, `--max-requests`, `--max-tokens`) |
-| `llmp privacy <off\|standard\|strict>` | Switch shield level, test text (`llmp privacy test "..."`), or enable CoreML ANE (`llmp privacy download`) |
+| `llmp privacy <off\|standard\|strict>` | Switch shield level, test text (`llmp privacy test "..."`), or enable Neural Engine (`llmp privacy download`) |
 
 <details>
 <summary>Declarative YAML config &amp; IP proxy (<code>~/.local-llm-proxy/config.yaml</code>)</summary>
@@ -95,7 +108,7 @@ Settings sync two-way with `~/.local-llm-proxy/config.yaml` (secrets stay in mac
 ```yaml
 version: 1
 privacy:
-  mode: standard              # off | standard | strict (Apple Neural Engine / NaturalLanguage)
+  mode: standard              # off | standard | strict
   rehydrate: true             # restore masked values in streamed replies
   maskLocalPaths: true        # /Users/<you>/... -> /Users/anon/...
   stripClientHeaders: true    # strip SDK tracking headers, metadata & image EXIF

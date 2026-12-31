@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import SwiftUI
 
-// Generates studio-quality README images (`docs/logo.png` and `docs/hero.png`)
+// Generates studio-quality README images (`docs/logo.png` and pure-white-background `docs/hero.png`)
 // using SwiftUI `ImageRenderer` with zero personal data.
 
 let repoRoot: String = {
@@ -15,17 +15,19 @@ let repoRoot: String = {
 let docsDir = "\(repoRoot)/docs"
 try FileManager.default.createDirectory(atPath: docsDir, withIntermediateDirectories: true)
 
-// MARK: - Palette
+// MARK: - Native macOS Light Palette (Pure White `#FFFFFF` Canvas)
 
-let canvasTop    = Color(red: 0.043, green: 0.063, blue: 0.102)
-let canvasBottom = Color(red: 0.024, green: 0.035, blue: 0.059)
-let accentBlue   = Color(red: 0.18, green: 0.52, blue: 0.98)
-let emerald      = Color(red: 0.13, green: 0.77, blue: 0.48)
-let amber        = Color(red: 0.96, green: 0.65, blue: 0.20)
-let winSurface   = Color(red: 0.105, green: 0.118, blue: 0.148)
-let groupSurface = Color(red: 0.142, green: 0.160, blue: 0.198)
-let popSurface   = Color(red: 0.118, green: 0.133, blue: 0.168)
-let subtleBorder = Color.white.opacity(0.09)
+let macBlue       = Color(red: 0.04, green: 0.48, blue: 1.00)
+let emerald       = Color(red: 0.06, green: 0.65, blue: 0.39)
+let emeraldSoft   = Color(red: 0.06, green: 0.72, blue: 0.44).opacity(0.12)
+let winChrome     = Color(red: 0.961, green: 0.965, blue: 0.973)
+let toolbarBg     = Color(red: 0.976, green: 0.980, blue: 0.986)
+let cardSurface   = Color.white
+let inkPrimary    = Color(red: 0.067, green: 0.094, blue: 0.153)
+let inkSecondary  = Color(red: 0.420, green: 0.447, blue: 0.502)
+let inkTertiary   = Color(red: 0.612, green: 0.639, blue: 0.686)
+let hairline      = Color.black.opacity(0.075)
+let winBorder     = Color.black.opacity(0.11)
 
 struct LogoGlyph: View {
     let size: CGFloat
@@ -82,9 +84,9 @@ struct LogoGlyph: View {
 struct TrafficDots: View {
     var body: some View {
         HStack(spacing: 7) {
-            Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34)).frame(width: 11, height: 11)
-            Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18)).frame(width: 11, height: 11)
-            Circle().fill(Color.white.opacity(0.18)).frame(width: 11, height: 11)
+            Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34)).frame(width: 11.5, height: 11.5)
+            Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18)).frame(width: 11.5, height: 11.5)
+            Circle().fill(Color(red: 0.16, green: 0.78, blue: 0.25)).frame(width: 11.5, height: 11.5)
         }
     }
 }
@@ -94,70 +96,86 @@ struct SwitchView: View {
     var body: some View {
         ZStack(alignment: on ? .trailing : .leading) {
             Capsule()
-                .fill(on ? accentBlue : Color.white.opacity(0.15))
+                .fill(on ? macBlue : Color.black.opacity(0.14))
                 .frame(width: 32, height: 18)
             Circle()
                 .fill(Color.white)
+                .shadow(color: Color.black.opacity(0.15), radius: 1, y: 0.5)
                 .frame(width: 14, height: 14)
                 .padding(.horizontal, 2)
         }
     }
 }
 
+struct SmallButtonPill: View {
+    let title: String
+    var green: Bool = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if green {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 10))
+            }
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+        }
+        .foregroundStyle(green ? emerald : inkPrimary)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3.5)
+        .background(green ? emeraldSoft : Color.white)
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(green ? emerald.opacity(0.25) : Color.black.opacity(0.13), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+}
+
 struct HeroShowcaseView: View {
     var body: some View {
         ZStack {
-            LinearGradient(colors: [canvasTop, canvasBottom], startPoint: .topLeading, endPoint: .bottomTrailing)
+            // Pure opaque white background (#FFFFFF) so GitHub Light & Dark modes render cleanly
+            Color.white
 
-            Circle()
-                .fill(accentBlue.opacity(0.16))
-                .frame(width: 620, height: 620)
-                .blur(radius: 130)
-                .offset(x: -320, y: -150)
-
-            Circle()
-                .fill(emerald.opacity(0.13))
-                .frame(width: 560, height: 560)
-                .blur(radius: 130)
-                .offset(x: 360, y: 180)
-
-            VStack(spacing: 24) {
+            VStack(spacing: 22) {
                 HStack(alignment: .top, spacing: 26) {
                     settingsWindow
-                        .frame(width: 730)
+                        .frame(width: 736)
 
                     menuBarPopover
-                        .frame(width: 330)
-                        .padding(.top, 14)
+                        .frame(width: 336)
+                        .padding(.top, 18)
                 }
 
-                HStack(spacing: 14) {
-                    trustPill(dot: emerald, text: "100% Local (127.0.0.1)")
-                    trustPill(dot: nil, text: "macOS Keychain Secrets")
-                    trustPill(dot: nil, text: "<0.2ms PII & Secret Shield")
-                    trustPill(dot: nil, text: "Virtual Tokens, Quotas & Cost")
-                    trustPill(dot: nil, text: "HTTP / SOCKS5 IP Tunnel")
+                HStack(spacing: 12) {
+                    trustPill(dot: emerald, text: "100% Local on Your Mac")
+                    trustPill(dot: nil, text: "macOS Keychain & ChatGPT OAuth")
+                    trustPill(dot: nil, text: "Apple Neural Engine Shield (2.5 ms)")
+                    trustPill(dot: nil, text: "300+ Providers")
+                    trustPill(dot: nil, text: "Scoped Keys & Spend Caps")
                 }
             }
-            .padding(38)
+            .padding(.horizontal, 36)
+            .padding(.vertical, 28)
         }
-        .frame(width: 1200, height: 640)
-        .environment(\.colorScheme, .dark)
+        .frame(width: 1180, height: 610)
+        .environment(\.colorScheme, .light)
     }
 
     private func trustPill(dot: Color?, text: String) -> some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 6) {
             if let dot {
                 Circle().fill(dot).frame(width: 7, height: 7)
             }
             Text(text)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.86))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(inkPrimary)
         }
         .padding(.horizontal, 13)
         .padding(.vertical, 6)
-        .background(Color.white.opacity(0.06))
-        .overlay(Capsule().strokeBorder(subtleBorder, lineWidth: 1))
+        .background(Color(red: 0.969, green: 0.973, blue: 0.980))
+        .overlay(Capsule().strokeBorder(Color.black.opacity(0.09), lineWidth: 1))
         .clipShape(Capsule())
     }
 
@@ -169,7 +187,7 @@ struct HeroShowcaseView: View {
                     TrafficDots()
                     Spacer()
                 }
-                HStack(spacing: 22) {
+                HStack(spacing: 20) {
                     toolbarTab("Keys", symbol: "key.horizontal", active: false)
                     toolbarTab("Providers", symbol: "server.rack", active: false)
                     toolbarTab("Privacy", symbol: "shield.lefthalf.filled", active: true)
@@ -178,299 +196,337 @@ struct HeroShowcaseView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(Color.white.opacity(0.03))
+            .padding(.vertical, 9)
+            .background(toolbarBg)
 
-            Divider().overlay(subtleBorder)
+            Rectangle().fill(hairline).frame(height: 1)
 
-            // Grouped Form Content
-            VStack(alignment: .leading, spacing: 14) {
-                // Group 1: Privacy Shield Controls
+            VStack(alignment: .leading, spacing: 13) {
+                // Section 1: Main Privacy Shield Card
                 VStack(spacing: 0) {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 11) {
                         ZStack {
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(accentBlue.opacity(0.18))
-                                .frame(width: 30, height: 30)
+                                .fill(emeraldSoft)
+                                .frame(width: 28, height: 28)
                             Image(systemName: "shield.lefthalf.filled")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(accentBlue)
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Local Privacy Shield")
                                 .font(.system(size: 13.5, weight: .semibold))
-                            Text("148 masked · 3 secret leaks blocked")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(emerald)
+                        }
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 5) {
+                                Text("Privacy Shield")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(inkPrimary)
+                                infoIcon
+                            }
+                            Text("1,482 masked · 4 secret leaks blocked")
+                                .font(.system(size: 11))
+                                .foregroundStyle(inkSecondary)
                         }
                         Spacer()
-                        HStack(spacing: 0) {
+                        HStack(spacing: 1) {
                             segItem("Off", selected: false)
                             segItem("Standard", selected: false)
                             segItem("Strict", selected: true)
                         }
-                        .background(Color.black.opacity(0.28))
+                        .padding(2)
+                        .background(Color.black.opacity(0.065))
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-                        Text("config.yaml…")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color.white.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
-                    .padding(12)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
 
-                    Divider().overlay(subtleBorder)
-                    formRow("API Keys & Secrets", badge: "Block Outbound Request", badgeColor: amber)
-                    Divider().overlay(subtleBorder)
-                    toggleRow("Mask PII & Rehydrate Responses (Email, IBAN, Card, Phone, IP)", on: true)
-                    Divider().overlay(subtleBorder)
-                    toggleRow("Mask Local macOS Paths (/Users/… → /Users/user_1)", on: true)
-                    Divider().overlay(subtleBorder)
-                    toggleRow("On-Device Name & Address NER (Apple NaturalLanguage)", on: true)
-                    Divider().overlay(subtleBorder)
-                    toggleRow("Scrub SDK Fingerprint Headers & Request Zero-Retention", on: true)
+                    rowDivider
+
+                    HStack(spacing: 6) {
+                        rowTitle("API Keys & Passwords")
+                        Spacer()
+                        HStack(spacing: 4) {
+                            Text("Block Request")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(inkPrimary)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(inkSecondary)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(Color(red: 0.965, green: 0.969, blue: 0.976))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.black.opacity(0.11), lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+
+                    rowDivider
+
+                    HStack(spacing: 8) {
+                        rowTitle("Personal & Financial Data")
+                        Spacer()
+                        Text("6/6")
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(inkSecondary)
+                        SmallButtonPill(title: "Customize…")
+                        SwitchView(on: true)
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+
+                    rowDivider
+
+                    HStack(spacing: 8) {
+                        rowTitle("Names & Street Addresses")
+                        Spacer()
+                        SmallButtonPill(title: "Neural Engine", green: true)
+                        SwitchView(on: true)
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+
+                    rowDivider
+                    simpleToggleRow("Hide Username in File Paths (/Users/…)", on: true)
+                    rowDivider
+                    simpleToggleRow("Remove App, Device & Photo GPS Tracking", on: true)
+                    rowDivider
+                    simpleToggleRow("Ask Providers Not to Train on Prompts", on: true)
                 }
-                .background(groupSurface)
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(subtleBorder, lineWidth: 1))
+                .background(cardSurface)
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(hairline, lineWidth: 1))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                // Group 2: Live Local Test
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Live Local Test")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                // Section 2: Compact Secondary Controls
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        rowTitle("Word Replacements")
                         Spacer()
-                        Text("4 detected · 0.14ms")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(emerald)
-                        Text("Would Block (secret)")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(amber)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 1.5)
-                            .background(amber.opacity(0.14))
-                            .clipShape(Capsule())
+                        Text("2 active")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(inkSecondary)
+                        SmallButtonPill(title: "Manage…")
                     }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text(verbatim: "IN")
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 28, alignment: .leading)
-                            Text(verbatim: "Email alice@acmebank.de from /Users/alice/repo key sk-proj-8f92… IBAN DE89370400440532013000")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(Color.white.opacity(0.86))
-                                .lineLimit(1)
-                        }
-                        Divider().overlay(subtleBorder)
-                        HStack(spacing: 6) {
-                            Text(verbatim: "OUT")
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(emerald)
-                                .frame(width: 28, alignment: .leading)
-                            Text(verbatim: "Email user_1@anon.local from /Users/user_1/repo key [REDACTED_SECRET_1] IBAN DE00ANON00000000000001")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(emerald)
-                                .lineLimit(1)
-                        }
+                    rowDivider
+
+                    HStack(spacing: 8) {
+                        rowTitle("Outbound IP Proxy")
+                        Spacer()
+                        Text("Direct")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(inkSecondary)
+                        SmallButtonPill(title: "Configure…")
                     }
-                    .padding(10)
-                    .background(Color.black.opacity(0.26))
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+
+                    rowDivider
+
+                    HStack(spacing: 8) {
+                        rowTitle("Shield Alerts")
+                        Spacer()
+                        SmallButtonPill(title: "Test Shield…")
+                        SmallButtonPill(title: "config.yaml…")
+                        SwitchView(on: true)
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
                 }
-                .padding(12)
-                .background(groupSurface)
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(subtleBorder, lineWidth: 1))
+                .background(cardSurface)
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(hairline, lineWidth: 1))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
-            .padding(18)
+            .padding(16)
         }
-        .background(winSurface)
-        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .shadow(color: Color.black.opacity(0.55), radius: 28, y: 14)
+        .background(winChrome)
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(winBorder, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .shadow(color: Color.black.opacity(0.11), radius: 22, y: 10)
+        .shadow(color: Color.black.opacity(0.05), radius: 4, y: 2)
     }
 
     private var menuBarPopover: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 ZStack {
-                    Circle().fill(emerald.opacity(0.24)).frame(width: 15, height: 15)
+                    Circle().fill(emerald.opacity(0.20)).frame(width: 15, height: 15)
                     Circle().fill(emerald).frame(width: 8.5, height: 8.5)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Local LLM Proxy")
                         .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(inkPrimary)
                     HStack(spacing: 4) {
                         Text("127.0.0.1:8787/v1")
                             .font(.system(size: 10.5, design: .monospaced))
                         Image(systemName: "doc.on.doc")
                             .font(.system(size: 9))
                     }
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(inkSecondary)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(Color.white.opacity(0.07))
+                    .background(Color.black.opacity(0.045))
                     .clipShape(Capsule())
                 }
                 Spacer()
-                Text("Stop")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.10))
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                SmallButtonPill(title: "Stop")
             }
             .padding(14)
 
-            Divider().overlay(subtleBorder)
+            rowDivider
 
             HStack(spacing: 0) {
                 popStat("1,420", "Requests")
-                Divider().overlay(subtleBorder).frame(height: 28)
+                Rectangle().fill(hairline).frame(width: 1, height: 28)
                 popStat("842k", "Tokens")
-                Divider().overlay(subtleBorder).frame(height: 28)
+                Rectangle().fill(hairline).frame(width: 1, height: 28)
                 popStat("$1.84", "Cost")
             }
             .padding(.vertical, 11)
 
             HStack(spacing: 8) {
-                provDot("Gemini", on: true)
-                provDot("Claude", on: true)
-                provDot("OpenAI", on: true)
-                provDot("Groq", on: true)
+                provDot("ChatGPT")
+                provDot("Claude")
+                provDot("Gemini")
+                provDot("300+")
                 Spacer()
                 HStack(spacing: 3) {
                     Image(systemName: "shield.lefthalf.filled").font(.system(size: 9.5))
-                    Text("Shield").font(.system(size: 10.5, weight: .medium))
+                    Text("Strict").font(.system(size: 10.5, weight: .semibold))
                 }
                 .foregroundStyle(emerald)
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 10)
 
-            Divider().overlay(subtleBorder)
+            rowDivider
 
-            VStack(spacing: 8) {
-                popKeyRow(name: "claude-code", stats: "812 req · $1.12", progress: 0.54)
-                popKeyRow(name: "cursor-ide", stats: "496 req · $0.58", progress: 0.31)
-                popKeyRow(name: "local-agent", stats: "112 req · $0.14", progress: nil)
+            VStack(spacing: 9) {
+                popKeyRow(name: "claude-code", stats: "812 req · $1.12", progress: 0.56)
+                popKeyRow(name: "opencode", stats: "496 req · $0.58", progress: 0.34)
+                popKeyRow(name: "cursor", stats: "112 req · $0.14", progress: 0.12)
             }
-            .padding(12)
+            .padding(13)
 
-            Divider().overlay(subtleBorder)
+            rowDivider
 
             HStack {
                 Text("Settings…  ⌘,")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(inkSecondary)
                 Spacer()
                 Text("Quit  ⌘Q")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(inkSecondary)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
         }
-        .background(popSurface)
-        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .shadow(color: Color.black.opacity(0.50), radius: 24, y: 12)
+        .background(Color.white)
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(winBorder, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .shadow(color: Color.black.opacity(0.10), radius: 20, y: 9)
+        .shadow(color: Color.black.opacity(0.04), radius: 3, y: 1)
+    }
+
+    private var rowDivider: some View {
+        Rectangle().fill(hairline).frame(height: 1)
+    }
+
+    private var infoIcon: some View {
+        Image(systemName: "info.circle")
+            .font(.system(size: 11.5))
+            .foregroundStyle(inkTertiary)
+    }
+
+    private func rowTitle(_ text: String) -> some View {
+        HStack(spacing: 5) {
+            Text(text)
+                .font(.system(size: 12.5))
+                .foregroundStyle(inkPrimary)
+            infoIcon
+        }
+    }
+
+    private func simpleToggleRow(_ title: String, on: Bool) -> some View {
+        HStack {
+            rowTitle(title)
+            Spacer()
+            SwitchView(on: on)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 8)
     }
 
     private func toolbarTab(_ label: String, symbol: String, active: Bool) -> some View {
-        VStack(spacing: 3) {
+        VStack(spacing: 2.5) {
             Image(systemName: symbol)
-                .font(.system(size: 14, weight: active ? .semibold : .regular))
-                .foregroundStyle(active ? accentBlue : Color.white.opacity(0.62))
+                .font(.system(size: 13.5, weight: active ? .semibold : .regular))
+                .foregroundStyle(active ? macBlue : inkSecondary)
             Text(label)
                 .font(.system(size: 10.5, weight: active ? .semibold : .regular))
-                .foregroundStyle(active ? Color.white : Color.white.opacity(0.62))
+                .foregroundStyle(active ? macBlue : inkSecondary)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .background(active ? Color.white.opacity(0.09) : Color.clear)
+        .background(active ? macBlue.opacity(0.10) : Color.clear)
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
     private func segItem(_ title: String, selected: Bool) -> some View {
         Text(title)
             .font(.system(size: 11, weight: selected ? .semibold : .regular))
-            .foregroundStyle(selected ? Color.white : Color.white.opacity(0.68))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(selected ? accentBlue : Color.clear)
+            .foregroundStyle(inkPrimary)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 3.5)
+            .background(selected ? Color.white : Color.clear)
+            .shadow(color: selected ? Color.black.opacity(0.08) : .clear, radius: 1.5, y: 0.5)
             .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-    }
-
-    private func formRow(_ title: String, badge: String, badgeColor: Color) -> some View {
-        HStack {
-            Text(title)
-                .font(.system(size: 12.5))
-            Spacer()
-            Text(badge)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(badgeColor)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2.5)
-                .background(badgeColor.opacity(0.14))
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8.5)
-    }
-
-    private func toggleRow(_ title: String, on: Bool) -> some View {
-        HStack {
-            Text(title)
-                .font(.system(size: 12.5))
-            Spacer()
-            SwitchView(on: on)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8.5)
     }
 
     private func popStat(_ val: String, _ label: String) -> some View {
         VStack(spacing: 2) {
             Text(val)
-                .font(.system(size: 15.5, weight: .semibold, design: .rounded))
+                .font(.system(size: 15, weight: .semibold, design: .rounded))
                 .monospacedDigit()
+                .foregroundStyle(inkPrimary)
             Text(label)
                 .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(inkSecondary)
         }
         .frame(maxWidth: .infinity)
     }
 
-    private func provDot(_ label: String, on: Bool) -> some View {
+    private func provDot(_ label: String) -> some View {
         HStack(spacing: 3.5) {
-            Circle().fill(on ? emerald : Color.white.opacity(0.25)).frame(width: 5.5, height: 5.5)
-            Text(label).font(.system(size: 10.5, weight: .medium))
+            Circle().fill(emerald).frame(width: 5.5, height: 5.5)
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(inkPrimary)
         }
     }
 
-    private func popKeyRow(name: String, stats: String, progress: Double?) -> some View {
+    private func popKeyRow(name: String, stats: String, progress: Double) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Circle().fill(emerald).frame(width: 6, height: 6)
-                Text(name).font(.system(size: 12, weight: .medium))
+                Text(name)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(inkPrimary)
                 Spacer()
-                Text(stats).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                Text(stats)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(inkSecondary)
             }
-            if let p = progress {
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.09)).frame(height: 4)
-                    Capsule().fill(accentBlue).frame(width: 280 * p, height: 4)
-                }
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.black.opacity(0.065)).frame(height: 4)
+                Capsule().fill(macBlue).frame(width: 280 * progress, height: 4)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 6)
     }
 }
 
@@ -478,6 +534,7 @@ struct HeroShowcaseView: View {
 func renderPNG<V: View>(_ view: V, scale: CGFloat = 2.0, to path: String) {
     let renderer = ImageRenderer(content: view)
     renderer.scale = scale
+    renderer.isOpaque = true
     guard let cgImage = renderer.cgImage else {
         fputs("Failed to render \(path)\n", stderr)
         exit(1)
@@ -492,6 +549,12 @@ func renderPNG<V: View>(_ view: V, scale: CGFloat = 2.0, to path: String) {
 }
 
 await MainActor.run {
-    renderPNG(LogoGlyph(size: 176).padding(12), scale: 2.0, to: "\(docsDir)/logo.png")
+    let logoRenderer = ImageRenderer(content: LogoGlyph(size: 176).padding(12))
+    logoRenderer.scale = 2.0
+    if let cg = logoRenderer.cgImage,
+       let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
+        try! png.write(to: URL(fileURLWithPath: "\(docsDir)/logo.png"))
+        print("Wrote \(docsDir)/logo.png")
+    }
     renderPNG(HeroShowcaseView(), scale: 2.0, to: "\(docsDir)/hero.png")
 }
