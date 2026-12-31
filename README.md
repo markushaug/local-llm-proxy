@@ -45,8 +45,12 @@ Your app gets back:      Here is the Acme quote for sarah@acme.com.
 Because detection runs natively in compiled Swift on your Mac's **Apple Neural Engine** combined with mathematical checksum validators, Local LLM Proxy catches more personal data in **2.5 ms** than multi-gigabyte Python and Docker privacy gateways:
 
 <p align="center">
-  <img src="docs/benchmark.svg" alt="Local LLM Proxy Benchmark — 95.9% Direct PII Masked at 2.5 ms on Apple Neural Engine, 98.9% on Unseen Real Court Text, 0/10 Coding-Agent Wire Leaks" width="920">
+  <a href="https://github.com/markushaug/llm-privacy-bench">
+    <img src="docs/benchmark.svg" alt="Local LLM Proxy Benchmark — 95.9% Direct PII Masked at 2.5 ms on Apple Neural Engine, 98.9% on Unseen Real Court Text, 0/10 Coding-Agent Wire Leaks" width="920">
+  </a>
 </p>
+
+Full first-party evaluation across 16 local systems, 7 public datasets (`1,407` documents in 7 languages), `1,272` agent requests, and reproduction scripts: [**`markushaug/llm-privacy-bench`**](https://github.com/markushaug/llm-privacy-bench).
 
 ---
 
