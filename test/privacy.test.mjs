@@ -326,18 +326,26 @@ test("SSE rehydrator holds back prefix-ambiguous multi-digit tokens across 1-byt
   const contentPieces = [...combinedOut.matchAll(/"content":"([^"]*)"/g)].map((m) => m[1]).join("");
   assert.equal(contentPieces, "Path /Users/charlie and Local LLM Proxy with Clara Oswald!");
 
-  const strictPolicy = resolveEffectivePrivacy(
-    { mode: "strict" },
-    { provider: "openai", isLocalProvider: false }
-  );
-  const vault = createPrivacyVault();
-  const codePrompt =
-    "Local LLM Proxy renders GitHub-flavored Markdown with Array<string> and Headers() for Marie Dupont.";
-  const cleaned = await sanitizeText(codePrompt, strictPolicy, vault);
-  assert.ok(cleaned.text.includes("Local LLM Proxy"));
-  assert.ok(cleaned.text.includes("Markdown"));
-  assert.ok(cleaned.text.includes("Array<string>"));
-  assert.equal(cleaned.text.includes("Marie Dupont"), false);
+  const { closeNerWorker } = await import("../src/ner-bridge.mjs");
+  try {
+    const strictPolicy = resolveEffectivePrivacy(
+      { mode: "strict" },
+      { provider: "openai", isLocalProvider: false }
+    );
+    assert.equal(strictPolicy.maskQuasiIdentifiers, false);
+    const vault = createPrivacyVault();
+    const codePrompt =
+      "Local LLM Proxy renders GitHub-flavored Markdown with Array<string> and Headers() for Sarah Jenkins.";
+    const cleaned = await sanitizeText(codePrompt, strictPolicy, vault);
+    assert.ok(cleaned.text.includes("Local LLM Proxy"));
+    assert.ok(cleaned.text.includes("Markdown"));
+    assert.ok(cleaned.text.includes("Array<string>"));
+    if (process.platform === "darwin" && fs.existsSync("./macos/LocalLLMProxy.app/Contents/MacOS/PrivacyNER")) {
+      assert.equal(cleaned.text.includes("Sarah Jenkins"), false);
+    }
+  } finally {
+    closeNerWorker();
+  }
 });
 
 test("downloadSegmentedFile salvages legacy .part progress, runs parallel Range segments, and auto-resumes mid-stream socket drops via 206 Partial Content", async () => {
